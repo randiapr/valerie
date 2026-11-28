@@ -1,0 +1,63 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/types",
+    "crates/core",
+    "crates/storage",
+    "crates/compression",
+    "crates/backend",
+    "crates/cli",
+    "crates/dashboard",
+    "crates/memory",
+    "crates/bench",
+]
+default-members = [
+    "crates/types",
+    "crates/core",
+    "crates/storage",
+    "crates/compression",
+    "crates/backend",
+    "crates/cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.0"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+valerie-types = { path = "crates/types" }
+valerie-core = { path = "crates/core" }
+valerie-memory = { path = "crates/memory" }
+valerie-storage = { path = "crates/storage" }
+valerie-compression = { path = "crates/compression" }
+
+# Storage: Apache Iceberg. iceberg-rust 0.11 pins arrow/parquet 58 and datafusion 54, so bump
+# these together, never one alone.
+iceberg = "0.11.0"
+iceberg-storage-opendal = { version = "0.11.0", features = ["opendal-s3"] }
+iceberg-datafusion = "0.11.0"
+datafusion = "54.2.0"
+
+anyhow = "1.0.105"
+thiserror = "2.0.21"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+uuid = { version = "1.29.3", features = ["serde"] }
+chrono = { version = "0.4.45", default-features = false, features = ["serde", "std"] }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync", "time", "process", "fs", "io-util", "signal"] }
+tokio-util = "0.7.20"
+tokio-stream = { version = "0.1.19", features = ["sync"] }
+futures = "0.3.34"
+async-trait = "0.1.92"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+toml = "0.9.12"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+
+# memvid-core 2.0.140 plus a fix for `LexNotEnabled` from unguarded legacy-lex fallbacks in
+# its Tantivy search (randiapr/memvid, branch fix/tantivy-lex-fallback-guard). Drop this once
+# upstream memvid ships the fix.
+[patch.crates-io]
+memvid-core = { git = "https://github.com/randiapr/memvid.git", rev = "ff9e6c47ece59c29f6a5a82a02b5414fea7b5112" }

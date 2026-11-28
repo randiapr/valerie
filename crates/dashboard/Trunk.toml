@@ -1,0 +1,10 @@
+[build]
+target = "index.html"
+dist = "dist"
+
+[serve]
+port = 8788
+
+# `trunk serve` proxies the API to a local valerie-backend.
+[[proxy]]
+backend = "http://127.0.0.1:8787/api/"

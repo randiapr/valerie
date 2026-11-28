@@ -1,0 +1,44 @@
+# cargo-deny: the supply-chain rules `cargo audit` doesn't cover. Advisories stay with `cargo audit`
+# (`just audit`, .github/workflows/audit.yaml), so an advisory ignore list, if one is ever needed,
+# lives in one place (.cargo/audit.toml).
+# Run: `just deny` (requires cargo-deny: cargo install cargo-deny --locked).
+
+[licenses]
+# valerie is Apache-2.0, so only permissive licenses are allowed. A dependency under a copyleft or
+# unrecognized license fails the check; adding one here must be a deliberate change. An SPDX `OR`
+# expression passes if any alternative is allowed.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-1-Clause",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "bzip2-1.0.6",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+
+[bans]
+# A `*` version requirement accepts any release, including a malicious one.
+wildcards = "deny"
+# Workspace crates depend on each other by path, which is not a wildcard.
+allow-wildcard-paths = true
+# The dependency tree is large (datafusion, iceberg, memvid) and duplicates are not ours to fix.
+multiple-versions = "allow"
+
+[sources]
+# Everything comes from crates.io, except memvid-core, which the workspace patches to the fork in
+# Cargo.toml's [patch.crates-io] (see CLAUDE.md). Any other git or alternate-registry dependency
+# must be a deliberate change to this file; drop the fork here when the patch goes.
+unknown-git = "deny"
+unknown-registry = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = ["https://github.com/randiapr/memvid.git"]

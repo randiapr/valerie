@@ -1,0 +1,22 @@
+# License headers, checked in CI by .github/workflows/license.yaml (apache/skywalking-eyes, the same
+# tool iceberg-rust uses). Run locally: `just license` (check) / `just license-fix` (add headers).
+# The header is the short copyright + SPDX form (the copyright line is NOTICE's); the full license
+# text is LICENSE. Keep the year in step with NOTICE.
+
+header:
+  license:
+    spdx-id: Apache-2.0
+    copyright-owner: Randi Apriansyah
+    copyright-year: "2026"
+    content: |
+      Copyright 2026 Randi Apriansyah
+      SPDX-License-Identifier: Apache-2.0
+    pattern: |
+      Copyright \d{4} Randi Apriansyah
+      SPDX-License-Identifier: Apache-2.0
+
+  # Rust sources only for now. Widening this (scripts, workflows, TOML) is a matter of adding globs.
+  paths:
+    - "crates/**/*.rs"
+
+  comment: on-failure

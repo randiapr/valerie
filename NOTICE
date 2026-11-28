@@ -1,0 +1,16 @@
+valerie
+Copyright 2026 Randi Apriansyah
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+valerie's compression engine (crates/compression) is original work. It follows ideas from the
+compression engine and proxy of rtk (https://github.com/rtk-ai/rtk), which are BUSL-1.1, but
+contains none of their code.
+
+Third-party software shipped in the valerie-backend container image (crates/backend/Dockerfile):
+
+  rtk 1.2.1 (https://github.com/rtk-ai/rtk, commit d0f0399a5ff8cd1d81325a033f0b2d8864d665f6),
+  built with --no-default-features: the Apache-2.0 "rtk-oss" edition, without rtk's BUSL-1.1
+  compression engine.
+  Copyright 2026 RTK AI Labs. Licensed under the Apache License, Version 2.0; its license is
+  included in the image at /usr/share/licenses/rtk/LICENSE.

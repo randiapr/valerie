@@ -1,0 +1,12 @@
+# Build context for the crates/*/Dockerfile images (built from the repo root). Keep secrets,
+# local data and build output out of it.
+**/.git
+.env
+.env.*
+!.env.example
+**/target
+/data
+/crates/dashboard/dist
+*.db
+*.db-journal
+.DS_Store

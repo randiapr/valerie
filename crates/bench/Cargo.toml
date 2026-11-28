@@ -1,0 +1,28 @@
+[package]
+name = "valerie-bench"
+description = "valerie benchmarks: LoCoMo long-term conversational memory QA"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "valerie-bench"
+path = "src/main.rs"
+
+[dependencies]
+valerie-core.workspace = true
+valerie-types.workspace = true
+valerie-memory.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+tokio.workspace = true
+futures.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+regex = "1.13.2"
+sha2 = "0.10.9"

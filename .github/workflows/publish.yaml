@@ -1,0 +1,319 @@
+name: Publish
+
+# Runs on every push to main. valerie has one version for every crate, `version` under
+# [workspace.package] in Cargo.toml. The `plan` job reads it and publishes only when no `vX.Y.Z`
+# git tag exists for it yet, so a merge that doesn't bump the version publishes nothing. The
+# Cargo.toml version alone decides: CHANGELOG.md only supplies the release notes (the Changelog
+# check on pull requests is what requires the bump and a matching `## [X.Y.Z]` heading).
+#
+# A new version publishes:
+#   - the images `valerie-backend` (crates/backend/Dockerfile: API, gateway, dashboard, rtk) and
+#     `valerie-bench` (crates/bench/Dockerfile) to GHCR, multi-arch (linux/amd64 + linux/arm64),
+#     tagged `X.Y.Z`, `X.Y`, from 1.0 on `X`, `sha-<short>` and `latest` (not for a pre-release);
+#   - the `valerie` CLI as release archives for Linux x86_64, Windows x86_64 and macOS arm64, each
+#     with a `.sha256`;
+#   - the GitHub release `vX.Y.Z`, whose notes are that version's section of CHANGELOG.md.
+#
+# Each image architecture is built natively on its own runner (Rust under QEMU would take hours)
+# and pushed by digest, then the `merge` job stitches the per-arch images into one tagged manifest
+# list.
+#
+# Run it by hand (workflow_dispatch) to publish a version whose run failed: the release (and its
+# git tag) is created last, so a version that wasn't fully published is picked up again.
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+# Queue rather than cancel: `latest` must end up on the newest version. GitHub keeps only the
+# newest queued run, which is fine: a run publishes the version at its own commit if it is still
+# unpublished.
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # The version to publish, or empty when `vX.Y.Z` is already released.
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - id: plan
+        run: |
+          version="$(sed -n '/^\[workspace\.package\]/,/^\[/ s/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -1)"
+          if [ -z "$version" ]; then
+            echo "::error file=Cargo.toml::no version under [workspace.package]"
+            exit 1
+          fi
+          if ! grep -qE "^## \[$version\]" CHANGELOG.md; then
+            echo "::warning file=CHANGELOG.md::no '## [$version]' heading for the workspace version; the release will have no notes"
+          fi
+
+          tag="v$version"
+          rc=0
+          git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1 || rc=$?
+          case "$rc" in
+            0) echo "$tag is already published"; version="" ;;
+            2) echo "$tag is new" ;;
+            *) echo "::error::could not look up tag $tag (git ls-remote exited $rc)"; exit 1 ;;
+          esac
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  images:
+    name: Build images ${{ matrix.platform }}
+    needs: plan
+    if: ${{ needs.plan.outputs.version != '' }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+
+      # The runner image's preinstalled SDKs we don't use; two release builds of the workspace in
+      # one builder need the room.
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # GHCR requires lowercase names, but the owner can be mixed-case on a fork.
+      - name: Image names
+        run: echo "IMAGE_PREFIX=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/valerie-" >> "$GITHUB_ENV"
+
+      # Both builds run in one buildx builder, one after the other, so the Dockerfiles' shared cargo
+      # cache mounts (`valerie-target`, `valerie-cargo-*`, `valerie-ort`) carry the backend's compiled
+      # dependencies over to the bench. Each image is pushed by digest only, without a tag: the
+      # `merge` job tags the manifest list. The tag rule here only gives the image its
+      # `org.opencontainers.image.version` label.
+      - name: Labels for valerie-backend
+        id: meta-backend
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE_PREFIX }}backend
+          tags: type=semver,pattern={{version}},value=v${{ needs.plan.outputs.version }}
+
+      - name: Push valerie-backend
+        id: push-backend
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: crates/backend/Dockerfile
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta-backend.outputs.labels }}
+          outputs: type=image,name=${{ env.IMAGE_PREFIX }}backend,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=backend-${{ matrix.arch }}
+          cache-to: type=gha,scope=backend-${{ matrix.arch }},mode=max
+
+      - name: Labels for valerie-bench
+        id: meta-bench
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE_PREFIX }}bench
+          tags: type=semver,pattern={{version}},value=v${{ needs.plan.outputs.version }}
+
+      - name: Push valerie-bench
+        id: push-bench
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: crates/bench/Dockerfile
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta-bench.outputs.labels }}
+          outputs: type=image,name=${{ env.IMAGE_PREFIX }}bench,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=bench-${{ matrix.arch }}
+          cache-to: type=gha,scope=bench-${{ matrix.arch }},mode=max
+
+      # One empty file per image, named after its digest, for the `merge` job to collect.
+      - name: Export digests
+        env:
+          BACKEND: ${{ steps.push-backend.outputs.digest }}
+          BENCH: ${{ steps.push-bench.outputs.digest }}
+        run: |
+          mkdir -p /tmp/digests/backend /tmp/digests/bench
+          touch "/tmp/digests/backend/${BACKEND#sha256:}" "/tmp/digests/bench/${BENCH#sha256:}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/digests
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: Publish valerie-${{ matrix.image }} ${{ needs.plan.outputs.version }}
+    needs: [plan, images]
+    if: ${{ needs.plan.outputs.version != '' }}
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        image: [backend, bench]
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: digests-*
+          merge-multiple: true
+          path: /tmp/digests
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image name
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/valerie-${{ matrix.image }}" >> "$GITHUB_ENV"
+
+      # metadata-action lowercases the image names too. The semver rules skip `X` while the major
+      # is 0, and a pre-release version (X.Y.Z-rc.1) doesn't take `latest`.
+      - name: Tags for valerie-${{ matrix.image }}
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: latest=${{ !contains(needs.plan.outputs.version, '-') }}
+          tags: |
+            type=semver,pattern={{version}},value=v${{ needs.plan.outputs.version }}
+            type=semver,pattern={{major}}.{{minor}},value=v${{ needs.plan.outputs.version }}
+            type=semver,pattern={{major}},value=v${{ needs.plan.outputs.version }}
+            type=sha,prefix=sha-
+
+      - name: Create manifest list and push
+        working-directory: /tmp/digests/${{ matrix.image }}
+        run: |
+          docker buildx imagetools create \
+            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            $(printf "$IMAGE@sha256:%s " *)
+
+      - name: Inspect
+        run: docker buildx imagetools inspect "$IMAGE:${{ needs.plan.outputs.version }}"
+
+  # The `valerie` CLI, built natively for each release target (the same `cargo build` as
+  # `just install-cli`), packaged with LICENSE, NOTICE and README.md.
+  cli:
+    name: CLI ${{ matrix.target }}
+    needs: plan
+    if: ${{ needs.plan.outputs.version != '' }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # The toolchain pinned in rust-toolchain.toml, plus the release target (each runner's own).
+      - run: rustup toolchain install --profile minimal --target ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - run: cargo build --release --locked -p valerie-cli --target ${{ matrix.target }}
+
+      - name: Package
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          name="valerie-$VERSION-$TARGET"
+          exe=valerie
+          [[ "$TARGET" == *windows* ]] && exe=valerie.exe
+          mkdir -p "dist/$name"
+          cp "target/$TARGET/release/$exe" LICENSE NOTICE README.md "dist/$name/"
+          cd dist
+          if [[ "$TARGET" == *windows* ]]; then
+            archive="$name.zip"
+            7z a -tzip "$archive" "$name" >/dev/null
+          else
+            archive="$name.tar.gz"
+            tar -czf "$archive" "$name"
+          fi
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$archive" > "$archive.sha256"
+          else
+            shasum -a 256 "$archive" > "$archive.sha256"
+          fi
+          rm -rf "$name"
+          ls -l
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cli-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # Last, so the tag only exists once every image and CLI archive is published (`plan` skips a
+  # version whose tag exists).
+  release:
+    name: Release v${{ needs.plan.outputs.version }}
+    needs: [plan, merge, cli]
+    if: ${{ needs.plan.outputs.version != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: cli-*
+          merge-multiple: true
+          path: dist
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          {
+            echo "Images: \`ghcr.io/$owner/valerie-backend:$VERSION\`, \`ghcr.io/$owner/valerie-bench:$VERSION\` (linux/amd64, linux/arm64)."
+            echo
+            echo "The \`valerie\` CLI for Linux x86_64, Windows x86_64 and macOS arm64 is attached below, each archive with its \`.sha256\`."
+            echo
+            awk -v heading="## [$VERSION]" '
+              index($0, heading) == 1 { found = 1; next }
+              found && /^## \[/ { exit }
+              found { print }
+            ' CHANGELOG.md
+          } > notes.md
+          flags=()
+          case "$VERSION" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "v$VERSION" --target "$GITHUB_SHA" --title "valerie $VERSION" \
+            --notes-file notes.md "${flags[@]}" dist/*
