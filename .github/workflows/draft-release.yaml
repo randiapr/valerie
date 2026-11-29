@@ -1,0 +1,112 @@
+name: Draft release
+
+# Runs on every push to main (and manually via workflow_dispatch). Computes the
+# next vX.Y.Z tag from Conventional Commits since the last vX.Y.Z release tag
+# (falling back to [workspace.package].version in Cargo.toml before the first
+# release) and maintains a single draft GitHub release with the commit log and
+# compare link.
+#
+# Publishing that draft release creates the git tag and triggers `publish.yaml`,
+# which builds and pushes the multi-arch GHCR images and attaches the CLI
+# archives to the release.
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: draft-release
+  cancel-in-progress: false
+
+jobs:
+  draft:
+    name: Draft release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: ./.github/actions/gitlog
+        name: Get changed commits
+        id: gitlog
+        with:
+          output-file: ./gitlog.md
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: ./.github/actions/next-version
+        name: Compute next version
+        id: next_version
+        with:
+          last-release: ${{ steps.gitlog.outputs.last_release }}
+          manifest: Cargo.toml
+
+      - name: Prepare release notes
+        if: steps.next_version.outputs.version != ''
+        env:
+          LAST_RELEASE: ${{ steps.gitlog.outputs.last_release }}
+          NEXT_VERSION: ${{ steps.next_version.outputs.version }}
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          version="${NEXT_VERSION#v}"
+          {
+            echo "## What's New"
+            echo
+            if [ -s ./gitlog.md ]; then
+              cat ./gitlog.md
+            else
+              echo "_No non-merge commits since ${LAST_RELEASE}._"
+            fi
+            echo
+            echo "## Artifacts"
+            echo
+            echo "- Images: \`ghcr.io/$owner/valerie-backend:$version\`, \`ghcr.io/$owner/valerie-bench:$version\` (\`linux/amd64\`, \`linux/arm64\`)"
+            echo "- CLI: \`valerie\` archives for Linux x86_64, Windows x86_64 and macOS arm64 (each with \`.sha256\`), attached when this release is published"
+            echo
+            echo "**Full changelog**: ${{ github.server_url }}/${{ github.repository }}/compare/${LAST_RELEASE}...${NEXT_VERSION}"
+          } > ./release-notes.md
+
+      - name: Check for already-published tag
+        id: existing
+        if: steps.next_version.outputs.version != ''
+        env:
+          NEXT_VERSION: ${{ steps.next_version.outputs.version }}
+        run: |
+          if git rev-parse -q --verify "refs/tags/$NEXT_VERSION" >/dev/null 2>&1; then
+            echo "Tag $NEXT_VERSION already exists, won't re-draft an already-published release" >&2
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Delete any prior vX.Y.Z draft (including an older bump like v0.1.1 now
+      # superseded by v0.2.0) so GitHub Releases never accumulates stale drafts.
+      - name: Remove stale drafts
+        if: steps.next_version.outputs.version != '' && steps.existing.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NEXT_VERSION: ${{ steps.next_version.outputs.version }}
+        run: |
+          draft_ids="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" \
+            | jq -r --arg tag "$NEXT_VERSION" \
+              '.[] | select(.draft and (.tag_name == $tag or (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")))) | .id')"
+          while IFS= read -r id; do
+            [ -z "$id" ] && continue
+            echo "Deleting stale draft release $id"
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/$id"
+          done <<<"$draft_ids"
+
+      - name: Create draft release
+        if: steps.next_version.outputs.version != '' && steps.existing.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NEXT_VERSION: ${{ steps.next_version.outputs.version }}
+        run: |
+          version="${NEXT_VERSION#v}"
+          flags=(--draft --target "$GITHUB_SHA" --title "valerie $version" --notes-file ./release-notes.md --repo "${{ github.repository }}")
+          case "$version" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$NEXT_VERSION" "${flags[@]}"

@@ -332,11 +332,14 @@ GitHub Actions (`.github/workflows/`) runs on every pull request to `main`:
 Locally: `just changelog-check`, `just license` (`just license-fix` adds missing headers),
 `just audit`, `just deny`.
 
-Merging a new version to `main` publishes it (`publish.yaml`): the images
+Every push to `main` maintains a draft GitHub release (`draft-release.yaml`), computing the next
+`vX.Y.Z` tag from Conventional Commits since the last `vX.Y.Z` tag (falling back to
+`[workspace.package].version` in `Cargo.toml` before the first release) and listing the commits
+since that tag. Publishing the draft triggers `publish.yaml`, which builds and pushes the images
 `ghcr.io/randiapr/valerie-backend` and `ghcr.io/randiapr/valerie-bench` (linux/amd64 and
-linux/arm64), and the release `vX.Y.Z` with the `valerie` CLI for Linux x86_64, Windows x86_64
-and macOS arm64 attached (each archive with a `.sha256`). The release is created last, so a
-failed run can be rerun by hand and picks the version up again.
+linux/arm64) and attaches the `valerie` CLI archives for Linux x86_64, Windows x86_64 and macOS
+arm64 (each with a `.sha256`) to that release. A failed publish can be rerun by hand via
+`workflow_dispatch` with the published tag.
 
 ## Dependencies worth knowing
 

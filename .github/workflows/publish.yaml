@@ -1,38 +1,35 @@
 name: Publish
 
-# Runs on every push to main. valerie has one version for every crate, `version` under
-# [workspace.package] in Cargo.toml. The `plan` job reads it and publishes only when no `vX.Y.Z`
-# git tag exists for it yet, so a merge that doesn't bump the version publishes nothing. The
-# Cargo.toml version alone decides: CHANGELOG.md only supplies the release notes (the Changelog
-# check on pull requests is what requires the bump and a matching `## [X.Y.Z]` heading).
+# Runs when a GitHub release is published (typically from the draft maintained by
+# `draft-release.yaml`), or manually via `workflow_dispatch` to re-run a failed
+# publish for an existing published release tag.
 #
-# A new version publishes:
-#   - the images `valerie-backend` (crates/backend/Dockerfile: API, gateway, dashboard, rtk) and
-#     `valerie-bench` (crates/bench/Dockerfile) to GHCR, multi-arch (linux/amd64 + linux/arm64),
-#     tagged `X.Y.Z`, `X.Y`, from 1.0 on `X`, `sha-<short>` and `latest` (not for a pre-release);
-#   - the `valerie` CLI as release archives for Linux x86_64, Windows x86_64 and macOS arm64, each
-#     with a `.sha256`;
-#   - the GitHub release `vX.Y.Z`, whose notes are that version's section of CHANGELOG.md.
+# For a published release `vX.Y.Z` (or pre-release `vX.Y.Z-...`), this workflow:
+#   - builds and pushes the images `valerie-backend` (crates/backend/Dockerfile:
+#     API, gateway, dashboard, rtk) and `valerie-bench` (crates/bench/Dockerfile)
+#     to GHCR, multi-arch (linux/amd64 + linux/arm64), tagged `X.Y.Z`, `X.Y`,
+#     from 1.0 on `X`, `sha-<short>` and `latest` (not for a pre-release);
+#   - builds the `valerie` CLI for Linux x86_64, Windows x86_64 and macOS arm64,
+#     packages each archive with its `.sha256`, and uploads them to the release.
 #
-# Each image architecture is built natively on its own runner (Rust under QEMU would take hours)
-# and pushed by digest, then the `merge` job stitches the per-arch images into one tagged manifest
-# list.
-#
-# Run it by hand (workflow_dispatch) to publish a version whose run failed: the release (and its
-# git tag) is created last, so a version that wasn't fully published is picked up again.
+# Each image architecture is built natively on its own runner (Rust under QEMU
+# would take hours) and pushed by digest, then the `merge` job stitches the
+# per-arch images into one tagged manifest list.
 on:
-  push:
-    branches:
-      - main
+  release:
+    types: [published]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Published release tag to build and attach artifacts for (e.g. v0.1.0)"
+        required: true
+        type: string
 
 permissions:
   contents: read
   packages: write
 
-# Queue rather than cancel: `latest` must end up on the newest version. GitHub keeps only the
-# newest queued run, which is fine: a run publishes the version at its own commit if it is still
-# unpublished.
+# Queue rather than cancel: `latest` must end up on the newest release.
 concurrency:
   group: publish
   cancel-in-progress: false
@@ -41,35 +38,64 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # The version to publish, or empty when `vX.Y.Z` is already released.
+  # Validate the release tag, resolve its commit SHA and pre-release status, and
+  # warn if Cargo.toml's [workspace.package] version differs from the tag.
   plan:
     name: Plan
     runs-on: ubuntu-latest
     outputs:
+      tag: ${{ steps.plan.outputs.tag }}
       version: ${{ steps.plan.outputs.version }}
+      short_sha: ${{ steps.plan.outputs.short_sha }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v7
 
       - id: plan
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          version="$(sed -n '/^\[workspace\.package\]/,/^\[/ s/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -1)"
-          if [ -z "$version" ]; then
-            echo "::error file=Cargo.toml::no version under [workspace.package]"
+          tag="${EVENT_TAG:-$INPUT_TAG}"
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::release tag '$tag' must match vX.Y.Z (optionally with a pre-release suffix)"
             exit 1
           fi
-          if ! grep -qE "^## \[$version\]" CHANGELOG.md; then
-            echo "::warning file=CHANGELOG.md::no '## [$version]' heading for the workspace version; the release will have no notes"
+          version="${tag#v}"
+
+          # Verify the GitHub release exists and is published (not a draft).
+          release_json="$(gh release view "$tag" --repo "${{ github.repository }}" --json isDraft,isPrerelease)"
+          is_draft="$(jq -r '.isDraft' <<<"$release_json")"
+          is_prerelease="$(jq -r '.isPrerelease' <<<"$release_json")"
+          if [ "$is_draft" = "true" ]; then
+            echo "::error::release $tag is still a draft; publish it before running this workflow"
+            exit 1
           fi
 
-          tag="v$version"
-          rc=0
-          git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1 || rc=$?
-          case "$rc" in
-            0) echo "$tag is already published"; version="" ;;
-            2) echo "$tag is new" ;;
-            *) echo "::error::could not look up tag $tag (git ls-remote exited $rc)"; exit 1 ;;
-          esac
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          # Fetch the exact tag commit so workflow_dispatch and release events behave identically.
+          git fetch --no-tags --depth=1 origin "+refs/tags/$tag:refs/tags/$tag"
+          short_sha="$(git rev-parse --short=7 "refs/tags/$tag^{commit}")"
+
+          cargo_version="$(git show "refs/tags/$tag:Cargo.toml" \
+            | sed -n '/^\[workspace\.package\]/,/^\[/ s/^version *= *"\([^"]*\)".*/\1/p' \
+            | awk 'NR==1 { print }')"
+          if [ -n "$cargo_version" ] && [ "$cargo_version" != "$version" ]; then
+            echo "::warning file=Cargo.toml::workspace version ($cargo_version) at $tag does not match release version ($version)"
+          fi
+
+          prerelease="false"
+          if [[ "$version" == *-* ]] || [ "$is_prerelease" = "true" ]; then
+            prerelease="true"
+          fi
+
+          echo "Planning publish for $tag (version=$version, sha=$short_sha, prerelease=$prerelease)"
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "short_sha=$short_sha"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
 
   images:
     name: Build images ${{ matrix.platform }}
@@ -88,6 +114,8 @@ jobs:
             runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.tag }}
 
       # The runner image's preinstalled SDKs we don't use; two release builds of the workspace in
       # one builder need the room.
@@ -198,12 +226,12 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: ${{ env.IMAGE }}
-          flavor: latest=${{ !contains(needs.plan.outputs.version, '-') }}
+          flavor: latest=${{ needs.plan.outputs.prerelease != 'true' }}
           tags: |
             type=semver,pattern={{version}},value=v${{ needs.plan.outputs.version }}
             type=semver,pattern={{major}}.{{minor}},value=v${{ needs.plan.outputs.version }}
             type=semver,pattern={{major}},value=v${{ needs.plan.outputs.version }}
-            type=sha,prefix=sha-
+            type=raw,value=sha-${{ needs.plan.outputs.short_sha }}
 
       - name: Create manifest list and push
         working-directory: /tmp/digests/${{ matrix.image }}
@@ -234,6 +262,8 @@ jobs:
             runner: macos-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.tag }}
 
       # The toolchain pinned in rust-toolchain.toml, plus the release target (each runner's own).
       - run: rustup toolchain install --profile minimal --target ${{ matrix.target }}
@@ -278,42 +308,24 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Last, so the tag only exists once every image and CLI archive is published (`plan` skips a
-  # version whose tag exists).
-  release:
-    name: Release v${{ needs.plan.outputs.version }}
-    needs: [plan, merge, cli]
+  # Upload the CLI archives and checksums onto the already-published GitHub release
+  # (`--clobber` keeps workflow_dispatch reruns idempotent without touching release notes).
+  attach:
+    name: Attach CLI to ${{ needs.plan.outputs.tag }}
+    needs: [plan, cli]
     if: ${{ needs.plan.outputs.version != '' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
-
       - uses: actions/download-artifact@v8
         with:
           pattern: cli-*
           merge-multiple: true
           path: dist
 
-      - name: Create release
+      - name: Upload CLI archives
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ needs.plan.outputs.version }}
-        run: |
-          owner="${GITHUB_REPOSITORY_OWNER,,}"
-          {
-            echo "Images: \`ghcr.io/$owner/valerie-backend:$VERSION\`, \`ghcr.io/$owner/valerie-bench:$VERSION\` (linux/amd64, linux/arm64)."
-            echo
-            echo "The \`valerie\` CLI for Linux x86_64, Windows x86_64 and macOS arm64 is attached below, each archive with its \`.sha256\`."
-            echo
-            awk -v heading="## [$VERSION]" '
-              index($0, heading) == 1 { found = 1; next }
-              found && /^## \[/ { exit }
-              found { print }
-            ' CHANGELOG.md
-          } > notes.md
-          flags=()
-          case "$VERSION" in *-*) flags+=(--prerelease) ;; esac
-          gh release create "v$VERSION" --target "$GITHUB_SHA" --title "valerie $VERSION" \
-            --notes-file notes.md "${flags[@]}" dist/*
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: gh release upload "$TAG" dist/* --clobber --repo "${{ github.repository }}"
