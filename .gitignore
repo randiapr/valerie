@@ -7,4 +7,5 @@
 .DS_Store
 docs/
 CLAUDE.md
-.agents/plugins/rtk/
+.agents
+AGENTS.md
