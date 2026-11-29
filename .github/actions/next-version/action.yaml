@@ -1,0 +1,27 @@
+name: Next version
+description: Computes the next vX.Y.Z tag from Conventional Commits since the last release, falling back to Cargo.toml before the first tag
+inputs:
+  last-release:
+    description: Last release tag, as output by the gitlog action
+    required: true
+  manifest:
+    description: Path to the workspace Cargo.toml used as fallback when no vX.Y.Z tag exists yet (empty to disable)
+    required: false
+    default: Cargo.toml
+outputs:
+  version:
+    description: Next vX.Y.Z tag to release, empty if no release-worthy commits were found
+    value: ${{ steps.next_version.outputs.version }}
+  bump:
+    description: Bump kind that was applied (initial, major, minor, patch, or none)
+    value: ${{ steps.next_version.outputs.bump }}
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      id: next_version
+      env:
+        LAST_RELEASE: ${{ inputs.last-release }}
+        MANIFEST: ${{ inputs.manifest }}
+      run: |
+        "${{ github.action_path }}/next-version.sh" --last-release "$LAST_RELEASE" --manifest "$MANIFEST"

@@ -2,8 +2,9 @@
 
 All notable changes to valerie are documented in this file. Every crate shares one version, `version`
 under `[workspace.package]` in `Cargo.toml`. A pull request that changes what valerie ships bumps it
-and adds its section here (the Changelog check), and merging a new version to `main` publishes it as
-the release `vX.Y.Z`, with this file's section as its notes (`.github/workflows/publish.yaml`).
+and adds its section here (the Changelog check). Pushes to `main` draft the next `vX.Y.Z` release
+(`.github/workflows/draft-release.yaml`), and publishing that draft builds and attaches the release
+images and CLI archives (`.github/workflows/publish.yaml`).
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and valerie adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)

@@ -1,0 +1,23 @@
+name: Git log
+description: Formats the commits since the last release tag into a changelog fragment
+inputs:
+  output-file:
+    description: File path to write the changelog content to (or - for stdout)
+    required: true
+  token:
+    description: Token used to look up each commit's GitHub author login
+    required: false
+outputs:
+  last_release:
+    description: Last vX.Y.Z release tag, or the repo's first commit SHA if none exists yet
+    value: ${{ steps.gitlog.outputs.last_release }}
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      id: gitlog
+      env:
+        OUTPUT_FILE: ${{ inputs.output-file }}
+        GITHUB_TOKEN: ${{ inputs.token }}
+      run: |
+        "${{ github.action_path }}/gitlog.sh" --output-file "$OUTPUT_FILE"
