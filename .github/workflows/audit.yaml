@@ -7,12 +7,16 @@ on:
     paths:
       - "**/Cargo.toml"
       - Cargo.lock
+      - .cargo/audit.toml
+      - deny.toml
   push:
     branches:
       - main
     paths:
       - "**/Cargo.toml"
       - Cargo.lock
+      - .cargo/audit.toml
+      - deny.toml
   # New advisories are published without any change to this repo.
   schedule:
     - cron: "0 0 * * *"

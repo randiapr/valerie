@@ -14,14 +14,13 @@ pub mod limiter;
 pub mod secret;
 
 use std::path::Path;
-use std::str::FromStr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use argon2::{Argon2, PasswordHasher, PasswordVerifier};
 use chrono::{DateTime, Utc};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
-use sqlx::{Row, SqlitePool};
 
 pub use limiter::LoginLimiter;
 
@@ -31,7 +30,9 @@ pub const DEFAULT_TOKEN_TTL: Duration = Duration::from_secs(90 * 24 * 3600);
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
     #[error(transparent)]
-    Db(#[from] sqlx::Error),
+    Db(#[from] rusqlite::Error),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
     #[error("password hashing failed: {0}")]
     Hash(String),
     #[error("{0}")]
@@ -170,8 +171,17 @@ pub fn check_password_strength(password: &str) -> Result<()> {
     Ok(())
 }
 
+fn revoke_user_tokens_on(conn: &Connection, email: &str) -> Result<u64> {
+    let n = conn.execute(
+        "UPDATE tokens SET revoked = 1 WHERE revoked = 0
+         AND user_id = (SELECT id FROM users WHERE email = ?1)",
+        params![email],
+    )?;
+    Ok(n as u64)
+}
+
 pub struct AuthStore {
-    pool: SqlitePool,
+    conn: Arc<Mutex<Connection>>,
     /// Verified for unknown emails, so a miss costs as much as a wrong password.
     dummy_hash: String,
 }
@@ -179,219 +189,274 @@ pub struct AuthStore {
 impl AuthStore {
     /// Opens (creating if needed) the database at `path`.
     pub async fn open(path: &Path) -> Result<Self> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| AuthError::Db(sqlx::Error::Io(e)))?;
-        }
-        private_file(path).map_err(|e| AuthError::Db(sqlx::Error::Io(e)))?;
-        let opts = SqliteConnectOptions::new()
-            .filename(path)
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .foreign_keys(true);
-        let pool = SqlitePoolOptions::new()
-            .max_connections(4)
-            .connect_with(opts)
-            .await?;
-        Self::with_pool(pool).await
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            private_file(&path)?;
+            let conn = Connection::open(&path)?;
+            conn.busy_timeout(Duration::from_secs(5))?;
+            conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
+            Self::init(conn)
+        })
+        .await
+        .map_err(|e| AuthError::Io(std::io::Error::other(e)))?
     }
 
     /// An in-memory database, for tests.
     pub async fn memory() -> Result<Self> {
-        let opts = SqliteConnectOptions::from_str("sqlite::memory:")?.foreign_keys(true);
-        // One connection: every connection to `:memory:` is a separate database.
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(opts)
-            .await?;
-        Self::with_pool(pool).await
+        tokio::task::spawn_blocking(|| {
+            let conn = Connection::open_in_memory()?;
+            conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+            Self::init(conn)
+        })
+        .await
+        .map_err(|e| AuthError::Io(std::io::Error::other(e)))?
     }
 
-    async fn with_pool(pool: SqlitePool) -> Result<Self> {
-        for stmt in [
+    fn init(conn: Connection) -> Result<Self> {
+        conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY,
                 email TEXT NOT NULL UNIQUE,
                 name TEXT NOT NULL,
                 password_hash TEXT NOT NULL,
                 disabled INTEGER NOT NULL DEFAULT 0,
-                created_at INTEGER NOT NULL)",
-            "CREATE TABLE IF NOT EXISTS tokens (
+                created_at INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS tokens (
                 hash TEXT PRIMARY KEY,
                 user_id INTEGER NOT NULL REFERENCES users(id),
                 label TEXT NOT NULL,
                 created_at INTEGER NOT NULL,
                 expires_at INTEGER NOT NULL,
                 last_used_at INTEGER,
-                revoked INTEGER NOT NULL DEFAULT 0)",
-            "CREATE TABLE IF NOT EXISTS auth_codes (
+                revoked INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS auth_codes (
                 hash TEXT PRIMARY KEY,
                 user_id INTEGER NOT NULL REFERENCES users(id),
                 challenge TEXT NOT NULL,
                 port INTEGER NOT NULL,
                 expires_at INTEGER NOT NULL,
-                used INTEGER NOT NULL DEFAULT 0)",
-        ] {
-            sqlx::query(stmt).execute(&pool).await?;
-        }
+                used INTEGER NOT NULL DEFAULT 0);",
+        )?;
         Ok(Self {
-            pool,
+            conn: Arc::new(Mutex::new(conn)),
             dummy_hash: hash_password("dummy password for timing")?,
         })
     }
 
-    fn user(row: &sqlx::sqlite::SqliteRow) -> Result<User> {
+    async fn with_conn<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let guard = conn.lock().unwrap_or_else(|e| e.into_inner());
+            f(&guard)
+        })
+        .await
+        .map_err(|e| AuthError::Io(std::io::Error::other(e)))?
+    }
+
+    fn user(row: &rusqlite::Row<'_>) -> rusqlite::Result<User> {
         Ok(User {
-            id: row.try_get("id")?,
-            email: row.try_get("email")?,
-            name: row.try_get("name")?,
-            disabled: row.try_get::<i64, _>("disabled")? != 0,
+            id: row.get("id")?,
+            email: row.get("email")?,
+            name: row.get("name")?,
+            disabled: row.get::<_, i64>("disabled")? != 0,
         })
     }
 
     pub async fn has_users(&self) -> Result<bool> {
-        let row = sqlx::query("SELECT EXISTS (SELECT 1 FROM users) AS any")
-            .fetch_one(&self.pool)
-            .await?;
-        Ok(row.try_get::<i64, _>("any")? != 0)
+        self.with_conn(|conn| {
+            let any: i64 =
+                conn.query_row("SELECT EXISTS (SELECT 1 FROM users)", [], |r| r.get(0))?;
+            Ok(any != 0)
+        })
+        .await
     }
 
     pub async fn add_user(&self, email: &str, name: &str, password: &str) -> Result<User> {
         let email = normalize_email(email)?;
         check_password_strength(password)?;
-        let name = name.trim();
+        let name = name.trim().to_owned();
         if name.is_empty() {
             return Err(AuthError::Invalid("a name is required".into()));
         }
-        let hash = hash_password(password)?;
-        let result = sqlx::query(
-            "INSERT INTO users (email, name, password_hash, created_at) VALUES (?, ?, ?, ?)",
-        )
-        .bind(&email)
-        .bind(name)
-        .bind(hash)
-        .bind(now())
-        .execute(&self.pool)
-        .await;
-        match result {
-            Ok(r) => Ok(User {
-                id: r.last_insert_rowid(),
-                email,
-                name: name.to_owned(),
-                disabled: false,
-            }),
-            Err(sqlx::Error::Database(e)) if e.is_unique_violation() => Err(AuthError::Invalid(
-                format!("{email} already has an account"),
-            )),
-            Err(e) => Err(e.into()),
-        }
+        let password = password.to_owned();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let hash = hash_password(&password)?;
+            let guard = conn.lock().unwrap_or_else(|e| e.into_inner());
+            let result = guard.execute(
+                "INSERT INTO users (email, name, password_hash, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params![email, name, hash, now()],
+            );
+            match result {
+                Ok(_) => Ok(User {
+                    id: guard.last_insert_rowid(),
+                    email,
+                    name,
+                    disabled: false,
+                }),
+                Err(rusqlite::Error::SqliteFailure(e, _))
+                    if e.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
+                {
+                    Err(AuthError::Invalid(format!("{email} already has an account")))
+                }
+                Err(e) => Err(e.into()),
+            }
+        })
+        .await
+        .map_err(|e| AuthError::Io(std::io::Error::other(e)))?
     }
 
     pub async fn list_users(&self) -> Result<Vec<User>> {
-        sqlx::query("SELECT id, email, name, disabled FROM users ORDER BY email")
-            .fetch_all(&self.pool)
-            .await?
-            .iter()
-            .map(Self::user)
-            .collect()
+        self.with_conn(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT id, email, name, disabled FROM users ORDER BY email")?;
+            let rows = stmt.query_map([], Self::user)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(Into::into)
+        })
+        .await
     }
 
     /// Disabling also revokes the user's tokens. Returns false for an unknown email.
     pub async fn set_disabled(&self, email: &str, disabled: bool) -> Result<bool> {
         let email = normalize_email(email)?;
-        let n = sqlx::query("UPDATE users SET disabled = ? WHERE email = ?")
-            .bind(i64::from(disabled))
-            .bind(&email)
-            .execute(&self.pool)
-            .await?
-            .rows_affected();
-        if disabled && n > 0 {
-            self.revoke_user_tokens(&email).await?;
-        }
-        Ok(n > 0)
+        self.with_conn(move |conn| {
+            let n = conn.execute(
+                "UPDATE users SET disabled = ?1 WHERE email = ?2",
+                params![i64::from(disabled), email],
+            )?;
+            if disabled && n > 0 {
+                revoke_user_tokens_on(conn, &email)?;
+            }
+            Ok(n > 0)
+        })
+        .await
     }
 
     /// Also revokes the user's tokens, so a reset logs every device out.
     pub async fn set_password(&self, email: &str, password: &str) -> Result<bool> {
         let email = normalize_email(email)?;
         check_password_strength(password)?;
-        let n = sqlx::query("UPDATE users SET password_hash = ? WHERE email = ?")
-            .bind(hash_password(password)?)
-            .bind(&email)
-            .execute(&self.pool)
-            .await?
-            .rows_affected();
-        if n > 0 {
-            self.revoke_user_tokens(&email).await?;
-        }
-        Ok(n > 0)
+        let password = password.to_owned();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let hash = hash_password(&password)?;
+            let guard = conn.lock().unwrap_or_else(|e| e.into_inner());
+            let n = guard.execute(
+                "UPDATE users SET password_hash = ?1 WHERE email = ?2",
+                params![hash, email],
+            )?;
+            if n > 0 {
+                revoke_user_tokens_on(&guard, &email)?;
+            }
+            Ok(n > 0)
+        })
+        .await
+        .map_err(|e| AuthError::Io(std::io::Error::other(e)))?
     }
 
     /// The user, if `password` is theirs and the account is enabled.
     pub async fn check_password(&self, email: &str, password: &str) -> Result<Option<User>> {
+        let password = password.to_owned();
+        let dummy = self.dummy_hash.clone();
         let Ok(email) = normalize_email(email) else {
-            verify_password(password, &self.dummy_hash);
+            tokio::task::spawn_blocking(move || verify_password(&password, &dummy))
+                .await
+                .map_err(|e| AuthError::Io(std::io::Error::other(e)))?;
             return Ok(None);
         };
-        let row = sqlx::query(
-            "SELECT id, email, name, disabled, password_hash FROM users WHERE email = ?",
-        )
-        .bind(&email)
-        .fetch_optional(&self.pool)
-        .await?;
-        let Some(row) = row else {
-            verify_password(password, &self.dummy_hash);
-            return Ok(None);
-        };
-        let hash: String = row.try_get("password_hash")?;
-        let user = Self::user(&row)?;
-        Ok((verify_password(password, &hash) && !user.disabled).then_some(user))
+        let row = self
+            .with_conn(move |conn| {
+                let row = conn
+                    .query_row(
+                        "SELECT id, email, name, disabled, password_hash FROM users WHERE email = ?1",
+                        params![email],
+                        |r| Ok((Self::user(r)?, r.get::<_, String>("password_hash")?)),
+                    )
+                    .optional()?;
+                Ok(row)
+            })
+            .await?;
+        tokio::task::spawn_blocking(move || match row {
+            Some((user, hash)) => {
+                Ok((verify_password(&password, &hash) && !user.disabled).then_some(user))
+            }
+            None => {
+                verify_password(&password, &dummy);
+                Ok(None)
+            }
+        })
+        .await
+        .map_err(|e| AuthError::Io(std::io::Error::other(e)))?
     }
 
     /// A one-time login code for `user`, bound to the CLI's PKCE challenge and port.
     pub async fn create_code(&self, user: &User, challenge: &str, port: u16) -> Result<String> {
         let code = secret::random_token("vlc_");
-        sqlx::query(
-            "INSERT INTO auth_codes (hash, user_id, challenge, port, expires_at) VALUES (?, ?, ?, ?, ?)",
-        )
-        .bind(secret::sha256_hex(&code))
-        .bind(user.id)
-        .bind(challenge)
-        .bind(i64::from(port))
-        .bind(now() + CODE_TTL.as_secs() as i64)
-        .execute(&self.pool)
-        .await?;
-        Ok(code)
+        let hash = secret::sha256_hex(&code);
+        let user_id = user.id;
+        let challenge = challenge.to_owned();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO auth_codes (hash, user_id, challenge, port, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    hash,
+                    user_id,
+                    challenge,
+                    i64::from(port),
+                    now() + CODE_TTL.as_secs() as i64
+                ],
+            )?;
+            Ok(code)
+        })
+        .await
     }
 
     /// Trades a login code for its user. The code is spent by any attempt, right or wrong,
     /// so a verifier can't be guessed against it.
     pub async fn redeem_code(&self, code: &str, verifier: &str, port: u16) -> Result<Option<User>> {
         let hash = secret::sha256_hex(code);
-        let row = sqlx::query(
-            "UPDATE auth_codes SET used = 1 WHERE hash = ? AND used = 0
-             RETURNING user_id, challenge, port, expires_at",
-        )
-        .bind(&hash)
-        .fetch_optional(&self.pool)
-        .await?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let fresh = row.try_get::<i64, _>("expires_at")? >= now();
-        let same_port = row.try_get::<i64, _>("port")? == i64::from(port);
-        let challenge: String = row.try_get("challenge")?;
-        if !(fresh && same_port && secret::pkce_matches(verifier, &challenge)) {
-            return Ok(None);
-        }
-        let user_id: i64 = row.try_get("user_id")?;
-        let user = sqlx::query("SELECT id, email, name, disabled FROM users WHERE id = ?")
-            .bind(user_id)
-            .fetch_optional(&self.pool)
-            .await?
-            .as_ref()
-            .map(Self::user)
-            .transpose()?;
-        Ok(user.filter(|u| !u.disabled))
+        let verifier = verifier.to_owned();
+        self.with_conn(move |conn| {
+            let row = conn
+                .query_row(
+                    "UPDATE auth_codes SET used = 1 WHERE hash = ?1 AND used = 0
+                     RETURNING user_id, challenge, port, expires_at",
+                    params![hash],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>("user_id")?,
+                            r.get::<_, String>("challenge")?,
+                            r.get::<_, i64>("port")?,
+                            r.get::<_, i64>("expires_at")?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((user_id, challenge, saved_port, expires_at)) = row else {
+                return Ok(None);
+            };
+            let fresh = expires_at >= now();
+            let same_port = saved_port == i64::from(port);
+            if !(fresh && same_port && secret::pkce_matches(&verifier, &challenge)) {
+                return Ok(None);
+            }
+            let user = conn
+                .query_row(
+                    "SELECT id, email, name, disabled FROM users WHERE id = ?1",
+                    params![user_id],
+                    Self::user,
+                )
+                .optional()?;
+            Ok(user.filter(|u| !u.disabled))
+        })
+        .await
     }
 
     /// A new CLI token for `user`. Returns it and its expiry.
@@ -402,19 +467,23 @@ impl AuthStore {
         ttl: Duration,
     ) -> Result<(String, DateTime<Utc>)> {
         let token = secret::random_token("vlr_");
+        let hash = secret::sha256_hex(&token);
+        let user_id = user.id;
         let expires = now() + ttl.as_secs() as i64;
         let label: String = label.trim().chars().take(100).collect();
-        sqlx::query(
-            "INSERT INTO tokens (hash, user_id, label, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
-        )
-        .bind(secret::sha256_hex(&token))
-        .bind(user.id)
-        .bind(if label.is_empty() { "cli".to_owned() } else { label })
-        .bind(now())
-        .bind(expires)
-        .execute(&self.pool)
-        .await?;
-        Ok((token, ts(expires)))
+        let label = if label.is_empty() {
+            "cli".to_owned()
+        } else {
+            label
+        };
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO tokens (hash, user_id, label, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![hash, user_id, label, now(), expires],
+            )?;
+            Ok((token, ts(expires)))
+        })
+        .await
     }
 
     /// The enabled user a live (unrevoked, unexpired) token belongs to.
@@ -423,71 +492,68 @@ impl AuthStore {
             return Ok(None);
         }
         let hash = secret::sha256_hex(token);
-        let row = sqlx::query(
-            "SELECT u.id, u.email, u.name, u.disabled FROM tokens t JOIN users u ON u.id = t.user_id
-             WHERE t.hash = ? AND t.revoked = 0 AND t.expires_at > ? AND u.disabled = 0",
-        )
-        .bind(&hash)
-        .bind(now())
-        .fetch_optional(&self.pool)
-        .await?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        // At most one write a minute per token.
-        sqlx::query(
-            "UPDATE tokens SET last_used_at = ?1 WHERE hash = ?2
-             AND (last_used_at IS NULL OR last_used_at < ?1 - 60)",
-        )
-        .bind(now())
-        .bind(&hash)
-        .execute(&self.pool)
-        .await?;
-        Ok(Some(Self::user(&row)?))
+        self.with_conn(move |conn| {
+            let user = conn
+                .query_row(
+                    "SELECT u.id, u.email, u.name, u.disabled FROM tokens t JOIN users u ON u.id = t.user_id
+                     WHERE t.hash = ?1 AND t.revoked = 0 AND t.expires_at > ?2 AND u.disabled = 0",
+                    params![hash, now()],
+                    Self::user,
+                )
+                .optional()?;
+            let Some(user) = user else {
+                return Ok(None);
+            };
+            // At most one write a minute per token.
+            conn.execute(
+                "UPDATE tokens SET last_used_at = ?1 WHERE hash = ?2
+                 AND (last_used_at IS NULL OR last_used_at < ?1 - 60)",
+                params![now(), hash],
+            )?;
+            Ok(Some(user))
+        })
+        .await
     }
 
     pub async fn revoke_token(&self, token: &str) -> Result<bool> {
-        let n = sqlx::query("UPDATE tokens SET revoked = 1 WHERE hash = ? AND revoked = 0")
-            .bind(secret::sha256_hex(token))
-            .execute(&self.pool)
-            .await?
-            .rows_affected();
-        Ok(n > 0)
+        let hash = secret::sha256_hex(token);
+        self.with_conn(move |conn| {
+            let n = conn.execute(
+                "UPDATE tokens SET revoked = 1 WHERE hash = ?1 AND revoked = 0",
+                params![hash],
+            )?;
+            Ok(n > 0)
+        })
+        .await
     }
 
     pub async fn revoke_user_tokens(&self, email: &str) -> Result<u64> {
         let email = normalize_email(email)?;
-        Ok(sqlx::query(
-            "UPDATE tokens SET revoked = 1 WHERE revoked = 0
-             AND user_id = (SELECT id FROM users WHERE email = ?)",
-        )
-        .bind(email)
-        .execute(&self.pool)
-        .await?
-        .rows_affected())
+        self.with_conn(move |conn| revoke_user_tokens_on(conn, &email))
+            .await
     }
 
     pub async fn list_tokens(&self, email: &str) -> Result<Vec<TokenInfo>> {
         let email = normalize_email(email)?;
-        let rows = sqlx::query(
-            "SELECT t.label, t.created_at, t.expires_at, t.last_used_at, t.revoked
-             FROM tokens t JOIN users u ON u.id = t.user_id WHERE u.email = ?
-             ORDER BY t.created_at DESC",
-        )
-        .bind(email)
-        .fetch_all(&self.pool)
-        .await?;
-        rows.iter()
-            .map(|r| {
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT t.label, t.created_at, t.expires_at, t.last_used_at, t.revoked
+                 FROM tokens t JOIN users u ON u.id = t.user_id WHERE u.email = ?1
+                 ORDER BY t.created_at DESC",
+            )?;
+            let rows = stmt.query_map(params![email], |r| {
                 Ok(TokenInfo {
-                    label: r.try_get("label")?,
-                    created_at: ts(r.try_get("created_at")?),
-                    expires_at: ts(r.try_get("expires_at")?),
-                    last_used_at: r.try_get::<Option<i64>, _>("last_used_at")?.map(ts),
-                    revoked: r.try_get::<i64, _>("revoked")? != 0,
+                    label: r.get("label")?,
+                    created_at: ts(r.get("created_at")?),
+                    expires_at: ts(r.get("expires_at")?),
+                    last_used_at: r.get::<_, Option<i64>>("last_used_at")?.map(ts),
+                    revoked: r.get::<_, i64>("revoked")? != 0,
                 })
-            })
-            .collect()
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(Into::into)
+        })
+        .await
     }
 }
 
@@ -613,8 +679,11 @@ mod tests {
 
         // Expired.
         let code = store.create_code(&alice, &challenge, 50001).await.unwrap();
-        sqlx::query("UPDATE auth_codes SET expires_at = 0")
-            .execute(&store.pool)
+        store
+            .with_conn(|conn| {
+                conn.execute("UPDATE auth_codes SET expires_at = 0", [])?;
+                Ok(())
+            })
             .await
             .unwrap();
         assert_eq!(
@@ -641,12 +710,18 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert!(listed[0].last_used_at.is_some());
         // Only the hash is stored.
-        let stored: i64 = sqlx::query("SELECT COUNT(*) FROM tokens WHERE hash = ?")
-            .bind(&token)
-            .fetch_one(&store.pool)
+        let tok = token.clone();
+        let stored: i64 = store
+            .with_conn(move |conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM tokens WHERE hash = ?1",
+                    params![tok],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
             .await
-            .unwrap()
-            .get(0);
+            .unwrap();
         assert_eq!(stored, 0);
 
         assert!(store.revoke_token(&token).await.unwrap());
@@ -687,5 +762,27 @@ mod tests {
         assert!(!p.may_use(None));
         assert!(Principal::Admin.may_use(Some("b@example.com")));
         assert_eq!(p.actor().as_deref(), Some("a@example.com"));
+    }
+
+    #[tokio::test]
+    async fn open_persists_accounts_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested/auth.db");
+        let store = AuthStore::open(&path).await.unwrap();
+        store
+            .add_user("alice@example.com", "Alice", PW)
+            .await
+            .unwrap();
+        drop(store);
+
+        let reopened = AuthStore::open(&path).await.unwrap();
+        assert_eq!(reopened.list_users().await.unwrap().len(), 1);
+        assert!(
+            reopened
+                .check_password("alice@example.com", PW)
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 }

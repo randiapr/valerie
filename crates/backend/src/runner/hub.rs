@@ -6,7 +6,7 @@
 
 use std::sync::Mutex;
 
-use chrono::Utc;
+use chrono::{SubsecRound, Utc};
 use tokio::sync::broadcast;
 use valerie_types::{AgentEvent, RunEvent, RunId};
 
@@ -41,7 +41,9 @@ impl Hub {
         let ev = RunEvent {
             run_id: self.run_id,
             seq: log.last().map_or(0, |e| e.seq + 1),
-            ts: Utc::now(),
+            // Iceberg stores timestamps with microsecond precision; truncate here so live events
+            // served from memory match the stored events on platforms with nanosecond clocks.
+            ts: Utc::now().trunc_subsecs(6),
             event,
         };
         log.push(ev.clone());
@@ -116,5 +118,16 @@ mod tests {
         assert_eq!(seqs(hub.events(None)), [0, 1, 3, 4]);
         assert_eq!(seqs(hub.events(Some(1))), [3, 4], "the gap at 2 is skipped");
         assert_eq!(seqs(hub.events(Some(2))), [3, 4]);
+    }
+
+    #[test]
+    fn published_timestamps_match_iceberg_microsecond_precision() {
+        let hub = Hub::new(RunId::new());
+        let ev = hub.publish(AgentEvent::AssistantMessage { text: "hi".into() });
+        assert_eq!(ev.ts.timestamp_subsec_nanos() % 1_000, 0);
+        assert_eq!(
+            chrono::DateTime::from_timestamp_micros(ev.ts.timestamp_micros()),
+            Some(ev.ts)
+        );
     }
 }

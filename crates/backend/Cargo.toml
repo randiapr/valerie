@@ -19,7 +19,7 @@ valerie-compression.workspace = true
 iceberg.workspace = true
 datafusion.workspace = true
 # Built-in accounts live in SQLite (`auth.db`).
-sqlx = { version = "0.8.6", default-features = false, features = ["sqlite", "runtime-tokio"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 
 anyhow.workspace = true
 thiserror.workspace = true

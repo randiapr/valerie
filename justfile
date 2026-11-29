@@ -61,6 +61,19 @@ clippy:
 test *args:
     cargo test {{ if args =~ '(^|\s)(-p|--package)(\s|=|$)' { "" } else { "--workspace" } }} "$@"
 
+# Tests on Linux like CI's runner, in Docker (`rust:1.100-trixie`, as the images build), for what only fails there (e.g. Linux clocks have nanoseconds, macOS microseconds); args as for `just test`. The first run builds everything into Docker volumes, later ones reuse them
+[group('check')]
+[positional-arguments]
+test-linux *args:
+    docker run --rm -t -v "$PWD:/src" -w /src \
+        -v valerie-linux-target:/src/target \
+        -v valerie-linux-rustup:/usr/local/rustup \
+        -v valerie-linux-cargo-registry:/usr/local/cargo/registry \
+        -v valerie-linux-cargo-git:/usr/local/cargo/git \
+        -e CARGO_TERM_COLOR=always -e CARGO_PROFILE_DEV_DEBUG=line-tables-only \
+        rust:1.100-trixie sh -c 'rustup toolchain install --profile minimal && exec cargo test "$@"' \
+        sh {{ if args =~ '(^|\s)(-p|--package)(\s|=|$)' { "" } else { "--workspace" } }} "$@"
+
 # Storage round trips against RustFS: catalog, Iceberg tables, objects, conditional writes (start it with `just docker-rustfs-up` or `just native-rustfs`)
 [group('check')]
 test-rustfs: _require-env
@@ -101,6 +114,75 @@ license-fix: (_license-eye "header" "fix")
 [group('check')]
 changelog-check base="origin/main":
     .github/scripts/check-changelog.sh {{ base }}
+
+# Before pushing: every check a pull request runs (CI, Security audit, Changelog, License header), cheapest first, each one even after another fails, then a summary
+[group('check')]
+ci base="origin/main":
+    #!/usr/bin/env bash
+    set -uo pipefail
+    base="{{ base }}"
+    # The Changelog check diffs against the base branch, so compare with its latest commit.
+    if [[ "$base" == origin/* ]]; then
+        git fetch -q origin "${base#origin/}" ||
+            echo "warning: couldn't fetch $base; comparing with the last fetched one" >&2
+    fi
+    results=()
+    failed=0
+    run() {
+        local name=$1 start=$SECONDS
+        shift
+        printf '\n==> %s: %s\n' "$name" "$*"
+        if "$@"; then
+            results+=("ok    $name ($((SECONDS - start))s)")
+        else
+            results+=("FAIL  $name ($((SECONDS - start))s)")
+            failed=1
+        fi
+    }
+    run fmt cargo fmt --all --check
+    run license just license
+    run changelog just changelog-check "$base"
+    run deny just deny
+    run audit just audit
+    run clippy just clippy
+    # CI tests on Linux; on another host, tests that only fail there pass here.
+    if [[ "$(uname -s)" == Linux ]]; then
+        run test cargo test --workspace
+    elif docker info >/dev/null 2>&1; then
+        run test-linux just test-linux
+    else
+        run "test (on $(uname -s); start Docker to test on Linux like CI)" cargo test --workspace
+    fi
+    # The ignored RustFS round trips (CI's integration job) need RustFS and its credentials.
+    if [[ -n "${VALERIE_S3_ACCESS_KEY_ID:-}" ]] && curl -fsS http://127.0.0.1:9000/health >/dev/null 2>&1; then
+        run rustfs just test-rustfs
+    else
+        results+=("skip  rustfs (start RustFS with \`just docker-rustfs-up\`, VALERIE_S3_* in .env)")
+    fi
+    # The CLI's Windows lint (CI's windows-latest job) needs a Windows host: its rustls
+    # dependency builds C code, so it can't be cross-checked from macOS or Linux.
+    printf '\n==> summary (not covered here: clippy for the CLI on Windows)\n'
+    printf '  %s\n' "${results[@]}"
+    if (( failed )); then
+        echo "A check above failed; the pull request would fail it too." >&2
+        exit 1
+    fi
+
+# Run `just ci` before every `git push` (a pre-push hook in .git/hooks; `git push --no-verify` skips it once)
+[group('check')]
+install-hooks:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    hook="$(git rev-parse --git-path hooks)/pre-push"
+    if [[ -e "$hook" ]] && ! grep -q 'installed by `just install-hooks`' "$hook"; then
+        echo "$hook exists and wasn't installed by this recipe; leaving it alone" >&2
+        exit 1
+    fi
+    printf '%s\n' '#!/bin/sh' \
+        '# installed by `just install-hooks`: the pull request checks, before anything is pushed' \
+        'exec just ci' > "$hook"
+    chmod +x "$hook"
+    echo "installed $hook: \`git push\` runs \`just ci\` first"
 
 _license-eye *args:
     #!/usr/bin/env bash

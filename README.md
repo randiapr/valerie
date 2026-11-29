@@ -299,6 +299,9 @@ writable by that user.
 
 ```sh
 just check                    # fmt-check + clippy (host and wasm dashboard, -D warnings) + tests
+just ci                       # before pushing: every pull request check (also deny, audit, license headers, changelog), then a summary
+just install-hooks            # `git push` runs `just ci` first (`git push --no-verify` skips it)
+just test-linux               # the tests on Linux in Docker, like CI (catches what only fails there)
 just test-memvid              # memvid end to end (downloads the embedding model once)
 just test-rustfs              # catalog, Iceberg and object round trips plus conditional writes; needs `just docker-rustfs-up` (or `native-rustfs`) + VALERIE_S3_* env
 ```
@@ -306,6 +309,11 @@ just test-rustfs              # catalog, Iceberg and object round trips plus con
 `crates/dashboard`, `crates/memory` and `crates/bench` are not in `default-members`, so a plain
 `cargo build` or `cargo test` at the root skips them. `just check` and `just test` cover the
 whole workspace.
+
+`just ci` runs each check even after one fails and ends with a summary. Off Linux it runs the
+tests through `just test-linux` when Docker is up, since some failures only show on Linux (its
+clock has nanoseconds; macOS's has microseconds). It runs the RustFS round trips only when RustFS
+is up, and can't cover the CLI's Windows clippy job, whose dependencies build C code for Windows.
 
 ## CI and releases
 

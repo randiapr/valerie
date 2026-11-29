@@ -36,7 +36,7 @@ multiple-versions = "allow"
 
 [sources]
 # Everything comes from crates.io, except memvid-core, which the workspace patches to the fork in
-# Cargo.toml's [patch.crates-io] (see CLAUDE.md). Any other git or alternate-registry dependency
+# Cargo.toml's [patch.crates-io] (see AGENTS.md). Any other git or alternate-registry dependency
 # must be a deliberate change to this file; drop the fork here when the patch goes.
 unknown-git = "deny"
 unknown-registry = "deny"
