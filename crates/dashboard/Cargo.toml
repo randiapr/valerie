@@ -1,0 +1,22 @@
+[package]
+name = "valerie-dashboard"
+description = "valerie web dashboard (Leptos CSR, built with trunk)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+valerie-types.workspace = true
+leptos = { version = "0.8.23", features = ["csr"] }
+leptos_router = "0.8.17"
+gloo-net = { version = "0.8.0", default-features = false, features = ["http", "json", "eventsource"] }
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+futures.workspace = true
+send_wrapper = "0.6.0"
+js-sys = "0.3.107"
+web-sys = { version = "0.3.107", features = ["Storage", "Window"] }
+console_error_panic_hook = "0.1.7"

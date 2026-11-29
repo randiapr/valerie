@@ -1,0 +1,23 @@
+[package]
+name = "valerie-compression"
+description = "valerie's token compression engine for tool output in model requests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+valerie-types.workspace = true
+valerie-storage.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11.2"
+chrono = { workspace = true, features = ["clock"] }
+tokio.workspace = true
+futures.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+valerie-types = { workspace = true, features = ["gen"] }

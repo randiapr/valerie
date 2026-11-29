@@ -1,0 +1,380 @@
+// Copyright 2026 Randi Apriansyah
+// SPDX-License-Identifier: Apache-2.0
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use std::io::BufRead;
+
+use anyhow::{Context, bail};
+use clap::{Parser, Subcommand};
+use tracing_subscriber::EnvFilter;
+use valerie_backend::auth::{AuthStore, LoginLimiter};
+use valerie_backend::config::{Config, ENV_API_TOKEN};
+use valerie_backend::gateway::Gateway;
+use valerie_backend::memory::MemoryService;
+use valerie_backend::runner::{RigExecutor, RunManager, RunnerConfig};
+use valerie_backend::state::AppState;
+use valerie_backend::storage::{self, RunStore};
+use valerie_compression::Compressor;
+use valerie_core::Rtk;
+
+#[derive(Debug, Parser)]
+#[command(name = "valerie-backend", version, about = "valerie backend server")]
+struct Args {
+    /// TOML config file. Without one, storage is in-memory (data lost on restart).
+    #[arg(long, short, env = "VALERIE_CONFIG", global = true)]
+    config: Option<PathBuf>,
+    /// Without a command, serve.
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Manage built-in accounts (people who sign in with `valerie login`).
+    Users {
+        #[command(subcommand)]
+        command: UsersCommand,
+    },
+    /// Manage users' CLI tokens.
+    Tokens {
+        #[command(subcommand)]
+        command: TokensCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum UsersCommand {
+    /// Create an account. The password is asked for (hidden), or read from stdin.
+    Add {
+        email: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    List,
+    /// Block sign-in and revoke the user's tokens.
+    Disable {
+        email: String,
+    },
+    Enable {
+        email: String,
+    },
+    /// Set a new password; revokes the user's tokens.
+    ResetPassword {
+        email: String,
+        #[arg(long)]
+        password_stdin: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TokensCommand {
+    List {
+        email: String,
+    },
+    /// Revoke all of a user's tokens (logs every device out).
+    Revoke {
+        email: String,
+    },
+}
+
+fn read_password(from_stdin: bool) -> anyhow::Result<String> {
+    if from_stdin {
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        return Ok(line.trim_end_matches(['\r', '\n']).to_owned());
+    }
+    let first = rpassword::prompt_password("Password: ")?;
+    let again = rpassword::prompt_password("Repeat password: ")?;
+    if first != again {
+        bail!("the passwords don't match");
+    }
+    Ok(first)
+}
+
+async fn admin(cfg: &Config, command: Command) -> anyhow::Result<()> {
+    let path = cfg.auth_db();
+    let auth = AuthStore::open(&path)
+        .await
+        .with_context(|| format!("opening {}", path.display()))?;
+    match command {
+        Command::Users { command } => match command {
+            UsersCommand::Add {
+                email,
+                name,
+                password_stdin,
+            } => {
+                let user = auth
+                    .add_user(&email, &name, &read_password(password_stdin)?)
+                    .await?;
+                println!("created {} ({})", user.email, user.name);
+            }
+            UsersCommand::List => {
+                for u in auth.list_users().await? {
+                    let state = if u.disabled { "disabled" } else { "active" };
+                    println!("{:<40} {:<8} {}", u.email, state, u.name);
+                }
+            }
+            UsersCommand::Disable { email } => {
+                found(auth.set_disabled(&email, true).await?, &email, "disabled")?
+            }
+            UsersCommand::Enable { email } => {
+                found(auth.set_disabled(&email, false).await?, &email, "enabled")?
+            }
+            UsersCommand::ResetPassword {
+                email,
+                password_stdin,
+            } => found(
+                auth.set_password(&email, &read_password(password_stdin)?)
+                    .await?,
+                &email,
+                "password reset; its tokens are revoked",
+            )?,
+        },
+        Command::Tokens { command } => match command {
+            TokensCommand::List { email } => {
+                for t in auth.list_tokens(&email).await? {
+                    println!(
+                        "{:<24} created {}  expires {}  last used {}{}",
+                        t.label,
+                        t.created_at.format("%Y-%m-%d"),
+                        t.expires_at.format("%Y-%m-%d"),
+                        t.last_used_at.map_or("never".to_owned(), |d| d
+                            .format("%Y-%m-%d %H:%M")
+                            .to_string()),
+                        if t.revoked { "  (revoked)" } else { "" }
+                    );
+                }
+            }
+            TokensCommand::Revoke { email } => {
+                println!("revoked {} tokens", auth.revoke_user_tokens(&email).await?);
+            }
+        },
+    }
+    Ok(())
+}
+
+fn found(ok: bool, email: &str, what: &str) -> anyhow::Result<()> {
+    if !ok {
+        bail!("no account for {email}");
+    }
+    println!("{email}: {what}");
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    let args = Args::parse();
+    let cfg = Config::load(args.config.as_deref())?;
+    std::fs::create_dir_all(&cfg.data_dir)
+        .with_context(|| format!("creating data dir {}", cfg.data_dir.display()))?;
+    if let Some(command) = args.command {
+        return admin(&cfg, command).await;
+    }
+    let data_dir = cfg.data_dir.canonicalize()?;
+
+    let auth = Arc::new(
+        AuthStore::open(&cfg.auth_db())
+            .await
+            .with_context(|| format!("opening {}", cfg.auth_db().display()))?,
+    );
+    let api_token = std::env::var(ENV_API_TOKEN).ok().filter(|t| !t.is_empty());
+    if api_token.is_none() && !auth.has_users().await? {
+        tracing::warn!(
+            "no {ENV_API_TOKEN} and no accounts: API authentication is DISABLED \
+             (add one with `valerie-backend users add`)"
+        );
+    }
+    if matches!(cfg.storage.catalog, storage::CatalogConfig::Memory) {
+        tracing::warn!("storage.catalog = memory: runs are lost on restart");
+    }
+    for warning in cfg.warnings() {
+        tracing::warn!("{warning}");
+    }
+
+    let rtk = Rtk::detect(cfg.rtk_path.clone());
+    match rtk.version().await {
+        Some(v) => tracing::info!(version = %v, "rtk found"),
+        None => tracing::warn!("rtk not found: shell output will not be compacted"),
+    }
+
+    let (storage, store) = storage::open_parts(&cfg.storage)
+        .await
+        .context("opening storage")?;
+    let compressor = Arc::new(
+        Compressor::start(&storage, cfg.compression.clone())
+            .await
+            .context("starting the compression engine")?,
+    );
+    let runs = Arc::new(RunManager::new(
+        store.clone() as Arc<dyn RunStore>,
+        Arc::new(RigExecutor { rtk }),
+        RunnerConfig {
+            data_dir,
+            model: cfg.agent.model.clone(),
+            max_turns: cfg.agent.max_turns,
+            max_concurrent_runs: cfg.agent.max_concurrent_runs,
+        },
+    ));
+    let llm = Arc::new(
+        Gateway::new(cfg.llm.clone(), std::env::var("ANTHROPIC_API_KEY").ok())
+            .with_google_key(std::env::var("GEMINI_API_KEY").ok())
+            .with_live(runs.clone())
+            .with_compressor(compressor.clone()),
+    );
+    if !llm.configured() {
+        tracing::warn!("ANTHROPIC_API_KEY is not set: the model gateway answers 503");
+    }
+    if compressor.enabled() {
+        tracing::info!(
+            upstream = llm.upstream(),
+            min_tokens = cfg.compression.floor(),
+            "model gateway compresses tool output"
+        );
+    } else {
+        tracing::warn!(
+            upstream = llm.upstream(),
+            "compression is off: tool output goes upstream unchanged"
+        );
+    }
+    match llm.resume_open(store.as_ref()).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(sessions = n, "resumed open CLI sessions"),
+        Err(e) => tracing::error!(error = %e, "resuming open CLI sessions failed"),
+    }
+    // Close sessions whose CLI went away without finishing (killed, lost its connection).
+    {
+        let (llm, store) = (llm.clone(), store.clone());
+        tokio::spawn(async move {
+            // A quarter of the timeout, so a session is closed at most ~25% late.
+            let every = (llm.idle_timeout() / 4).clamp(
+                std::time::Duration::from_secs(1),
+                std::time::Duration::from_secs(60),
+            );
+            let mut tick = tokio::time::interval(every);
+            loop {
+                tick.tick().await;
+                llm.reap_idle(llm.idle_timeout(), store.as_ref()).await;
+            }
+        });
+    }
+    let memory = start_memory(&cfg, store.clone())?;
+    let state = AppState {
+        store: store.clone(),
+        runs: runs.clone(),
+        llm,
+        auth,
+        login: Arc::new(LoginLimiter::default()),
+        memory: memory.clone(),
+        api_token: api_token.map(Arc::from),
+    };
+    let app = valerie_backend::api::router(state, cfg.dashboard_dir.as_deref());
+
+    let listener = tokio::net::TcpListener::bind(cfg.listen)
+        .await
+        .with_context(|| format!("binding {}", cfg.listen))?;
+    tracing::info!(addr = %cfg.listen, "listening");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+
+    tracing::info!(
+        active = runs.active_count(),
+        "shutting down; cancelling active runs"
+    );
+    runs.cancel_all();
+    // Give run tasks a moment to record their final status before the last flush.
+    for _ in 0..50 {
+        if runs.active_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    // CLI sessions stay open across a restart; keep the events they uploaded.
+    runs.suspend_sessions().await;
+    if memory.pending() > 0 {
+        tracing::info!(namespaces = memory.pending(), "committing long-term memory");
+        memory.commit_all().await;
+    }
+    if let Err(e) = compressor.shutdown().await {
+        tracing::error!(error = %e, "flushing compressed-block records failed");
+    }
+    store.shutdown().await.context("final flush")?;
+    Ok(())
+}
+
+/// Long-term memory, loaded in the background: the first start downloads the embedding model
+/// (~134 MB), and sessions work without memory until it is ready.
+fn start_memory(cfg: &Config, store: Arc<dyn RunStore>) -> anyhow::Result<Arc<MemoryService>> {
+    if !cfg.memory.enabled {
+        tracing::info!("long-term memory is off ([memory] enabled = false)");
+        return Ok(Arc::new(MemoryService::disabled()));
+    }
+    let dir = cfg.memory_dir();
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    // It holds what people said in their sessions.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    // Records are kept in the `memories` table too; the memvid files are an index of it.
+    let memory = Arc::new(MemoryService::starting(cfg.memory.recall_k).with_store(store));
+    {
+        let memory = memory.clone();
+        tokio::spawn(async move {
+            match valerie_memory::memvid::MemvidBackend::new(&dir).await {
+                Ok(backend) => {
+                    use valerie_memory::MemoryBackend;
+                    tracing::info!(backend = %backend.describe(), dir = %dir.display(), "long-term memory ready");
+                    memory.set_ready(Arc::new(backend));
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "long-term memory failed to start; sessions run without it");
+                    memory.set_failed(e.to_string());
+                }
+            }
+        });
+    }
+    {
+        let memory = memory.clone();
+        let every = std::time::Duration::from_secs(cfg.memory.commit_interval_secs.max(10));
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(every);
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                memory.commit_all().await;
+            }
+        });
+    }
+    Ok(memory)
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let term = async {
+        if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            s.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => {},
+        () = term => {},
+    }
+}

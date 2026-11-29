@@ -1,0 +1,252 @@
+// Copyright 2026 Randi Apriansyah
+// SPDX-License-Identifier: Apache-2.0
+
+//! Backend configuration: a TOML file (all fields optional) plus env vars for secrets.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use anyhow::Context;
+use serde::Deserialize;
+use serde::de::IgnoredAny;
+use valerie_compression::Policy as CompressionConfig;
+
+use crate::storage::StorageConfig;
+
+/// Env var with the bearer token API clients must send. Unset = auth disabled (dev only).
+pub const ENV_API_TOKEN: &str = "VALERIE_API_TOKEN";
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub listen: SocketAddr,
+    pub data_dir: PathBuf,
+    /// Built dashboard (`trunk build --release`); served at `/` when set and present.
+    pub dashboard_dir: Option<PathBuf>,
+    /// Explicit rtk binary; defaults to `rtk` on PATH.
+    pub rtk_path: Option<PathBuf>,
+    pub agent: AgentConfig,
+    pub storage: StorageConfig,
+    pub llm: LlmConfig,
+    /// The compression engine the gateway runs on tool output in model calls.
+    pub compression: CompressionConfig,
+    pub auth: AuthConfig,
+    pub memory: MemoryConfig,
+}
+
+/// Long-term project memory for CLI sessions.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MemoryConfig {
+    pub enabled: bool,
+    /// Where namespaces (`.mv2` files) live; default `<data_dir>/memory`.
+    pub dir: Option<PathBuf>,
+    /// Hits recalled before each turn.
+    pub recall_k: usize,
+    /// How often pending records are committed (made searchable) while sessions run.
+    pub commit_interval_secs: u64,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            dir: None,
+            recall_k: 5,
+            commit_interval_secs: 300,
+        }
+    }
+}
+
+/// Built-in accounts.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AuthConfig {
+    /// The accounts database; default `<data_dir>/auth.db`.
+    pub db: Option<PathBuf>,
+}
+
+impl Config {
+    pub fn memory_dir(&self) -> PathBuf {
+        self.memory
+            .dir
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("memory"))
+    }
+
+    pub fn auth_db(&self) -> PathBuf {
+        self.auth
+            .db
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("auth.db"))
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            listen: SocketAddr::from(([127, 0, 0, 1], 8787)),
+            data_dir: PathBuf::from("data"),
+            dashboard_dir: Some(PathBuf::from("crates/dashboard/dist")),
+            rtk_path: None,
+            agent: AgentConfig::default(),
+            storage: StorageConfig::default(),
+            llm: LlmConfig::default(),
+            compression: CompressionConfig::default(),
+            auth: AuthConfig::default(),
+            memory: MemoryConfig::default(),
+        }
+    }
+}
+
+/// The model gateway CLI sessions call (`/llm/...`). The provider keys come from
+/// `ANTHROPIC_API_KEY` / `GEMINI_API_KEY`, never from this file.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LlmConfig {
+    /// Where Anthropic Messages calls go (`https://api.anthropic.com`, or a test double).
+    pub upstream: String,
+    /// Where Gemini (`gemini-*`) calls go.
+    pub google_upstream: String,
+    /// Model ids sessions may use; a trailing `*` matches a prefix.
+    pub allowed_models: Vec<String>,
+    /// Largest `max_tokens` a call may ask for.
+    pub max_tokens_cap: u64,
+    /// Deprecated and ignored: rtk-proxy's usage database, from before the gateway compressed
+    /// in-process. Still accepted so older config files load; startup warns about it.
+    pub rtk_proxy_db: Option<IgnoredAny>,
+    /// A CLI session unheard from (no model call, no heartbeat) for this long is closed as
+    /// abandoned. The CLI sends a heartbeat every 60 s, so keep this well above that.
+    pub session_idle_timeout_secs: u64,
+}
+
+impl Default for LlmConfig {
+    fn default() -> Self {
+        Self {
+            upstream: ANTHROPIC_UPSTREAM.to_owned(),
+            google_upstream: "https://generativelanguage.googleapis.com".to_owned(),
+            allowed_models: vec!["claude-*".to_owned(), "gemini-*".to_owned()],
+            max_tokens_cap: 64_000,
+            rtk_proxy_db: None,
+            session_idle_timeout_secs: 600,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentConfig {
+    pub model: String,
+    pub max_turns: usize,
+    pub max_concurrent_runs: usize,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            model: valerie_core::DEFAULT_MODEL.to_owned(),
+            max_turns: 30,
+            max_concurrent_runs: 4,
+        }
+    }
+}
+
+/// Anthropic's API, the default `[llm] upstream`.
+pub const ANTHROPIC_UPSTREAM: &str = "https://api.anthropic.com";
+/// Where rtk-proxy used to listen; an upstream still pointing here reaches nothing now.
+const OLD_RTK_PROXY: &str = "127.0.0.1:8080";
+
+impl Config {
+    /// Settings that load but no longer do what they used to, as messages to log at startup.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = self.storage.warnings();
+        if self.llm.rtk_proxy_db.is_some() {
+            out.push(
+                "[llm] rtk_proxy_db is ignored: the gateway compresses tool output itself \
+                 (see [compression]); remove it"
+                    .to_owned(),
+            );
+        }
+        if self.llm.upstream.contains(OLD_RTK_PROXY) {
+            out.push(format!(
+                "[llm] upstream {} looks like the old rtk-proxy address; rtk-proxy is no longer \
+                 used, so point it at {ANTHROPIC_UPSTREAM}",
+                self.llm.upstream
+            ));
+        }
+        out
+    }
+
+    /// Reads `path` if given; otherwise defaults (in-memory storage).
+    pub fn load(path: Option<&Path>) -> anyhow::Result<Self> {
+        let Some(path) = path else {
+            return Ok(Self::default());
+        };
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("reading config {}", path.display()))?;
+        toml::from_str(&text).with_context(|| format!("parsing config {}", path.display()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::CatalogConfig;
+
+    #[test]
+    fn example_config_parses() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/valerie.example.toml");
+        let cfg = Config::load(Some(&path)).unwrap();
+        assert_eq!(cfg.agent.model, "claude-opus-5-5");
+        assert_eq!(cfg.llm.upstream, ANTHROPIC_UPSTREAM);
+        assert!(cfg.warnings().is_empty(), "{:?}", cfg.warnings());
+        match cfg.storage.catalog {
+            CatalogConfig::S3 { warehouse, s3, .. } => {
+                assert_eq!(warehouse, "s3://valerie-warehouse");
+                assert!(s3.path_style);
+            }
+            CatalogConfig::Memory => panic!("example uses the s3 catalog"),
+        }
+    }
+
+    #[test]
+    fn docker_config_parses() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/valerie.docker.toml");
+        let cfg = Config::load(Some(&path)).unwrap();
+        assert!(
+            cfg.listen.ip().is_unspecified(),
+            "reachable from outside the container"
+        );
+        assert_eq!(cfg.dashboard_dir.as_deref(), Some(Path::new("/dashboard")));
+        assert_eq!(cfg.llm.upstream, ANTHROPIC_UPSTREAM);
+        assert!(matches!(cfg.storage.catalog, CatalogConfig::S3 { .. }));
+        assert!(cfg.compression.enabled);
+        assert!(cfg.warnings().is_empty(), "{:?}", cfg.warnings());
+    }
+
+    #[test]
+    fn rtk_proxy_era_configs_still_load_with_warnings() {
+        let cfg: Config = toml::from_str(
+            "[llm]\nupstream = \"http://127.0.0.1:8080\"\nrtk_proxy_db = \"data/rtk-proxy/rtk-proxy.db\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.warnings().len(), 2, "{:?}", cfg.warnings());
+    }
+
+    #[test]
+    fn compression_section() {
+        let cfg: Config = toml::from_str("[compression]\nmin_tokens = 2000\n").unwrap();
+        assert!(cfg.compression.enabled);
+        assert_eq!(cfg.compression.min_tokens, 2000);
+        assert!(toml::from_str::<Config>("[compression]\nbogus = 1\n").is_err());
+    }
+
+    #[test]
+    fn empty_config_is_memory() {
+        let cfg: Config = toml::from_str("").unwrap();
+        assert!(matches!(cfg.storage.catalog, CatalogConfig::Memory));
+        assert!(cfg.compression.enabled);
+        assert!(cfg.warnings().is_empty());
+        assert_eq!(cfg.storage.flush_rows, 5_000);
+    }
+}

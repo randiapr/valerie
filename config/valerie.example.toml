@@ -1,0 +1,57 @@
+# valerie backend config. Run with: valerie-backend --config config/valerie.toml
+# Secrets are never read from this file; see .env.example for the env vars.
+
+listen = "127.0.0.1:8787"
+# Where per-run workspaces are created.
+data_dir = "data"
+# Built dashboard assets (`trunk build --release` in crates/dashboard).
+dashboard_dir = "crates/dashboard/dist"
+
+[agent]
+model = "claude-opus-5-5"
+max_turns = 30
+
+[storage]
+# "memory" keeps everything in-process (lost on restart).
+# "s3" keeps everything on S3 (RustFS): the Iceberg catalog's table pointers under
+# <warehouse>/catalog/, table data under <warehouse>/tables/, objects under <warehouse>/objects/.
+catalog = "s3"
+warehouse = "s3://valerie-warehouse"
+flush_rows = 5000
+flush_interval_secs = 10
+
+[storage.s3]
+endpoint = "http://localhost:9000"
+region = "us-east-1"
+path_style = true
+
+[llm]
+# The model gateway CLI sessions call. Anthropic calls go to `upstream`, Gemini calls to
+# `google_upstream`; the keys come from ANTHROPIC_API_KEY and GEMINI_API_KEY, never from this file.
+upstream = "https://api.anthropic.com"
+google_upstream = "https://generativelanguage.googleapis.com"
+allowed_models = ["claude-*", "gemini-*"]
+max_tokens_cap = 64000
+
+[compression]
+# The gateway compresses tool output in every model call (Anthropic and Gemini) before it goes
+# upstream. Output of at least `min_tokens` (estimated) becomes a preview whose full text the
+# agent fetches with its `retrieve` tool; the originals are stored next to the warehouse
+# (`<warehouse>/objects/compression/v1/...`). Smaller output is only normalized. Changing these
+# re-renders open sessions' history once (one prompt-cache miss each).
+enabled = true
+min_tokens = 1500
+
+[auth]
+# Built-in accounts and CLI tokens (SQLite). Default: <data_dir>/auth.db. Manage accounts with
+# `valerie-backend users add|list|disable|enable|reset-password` and `tokens list|revoke`.
+# db = "data/auth.db"
+
+[memory]
+# Long-term project memory for CLI sessions (memvid). One memory per git project, shared by
+# everyone who works on it here; folders without a git origin get a memory private to the user.
+# The first start downloads the embedding model (~134 MB).
+enabled = true
+# dir = "data/memory"
+recall_k = 5
+commit_interval_secs = 300

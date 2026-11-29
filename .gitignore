@@ -1,0 +1,10 @@
+/target
+/data
+/crates/dashboard/dist
+.env
+*.db
+*.db-journal
+.DS_Store
+docs/
+CLAUDE.md
+.agents/plugins/rtk/

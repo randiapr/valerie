@@ -1,0 +1,59 @@
+[package]
+name = "valerie-backend"
+description = "valerie backend: API, run orchestration and Iceberg storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+valerie-types = { workspace = true, features = ["gen"] }
+valerie-core.workspace = true
+
+# Storage: the shared Iceberg + RustFS layer. The backend's own tables and queries use iceberg and
+# datafusion directly (versions pinned together in the workspace).
+valerie-storage.workspace = true
+# In-process compression of tool output in gateway calls.
+valerie-compression.workspace = true
+iceberg.workspace = true
+datafusion.workspace = true
+# Built-in accounts live in SQLite (`auth.db`).
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+
+anyhow.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono = { workspace = true, features = ["clock"] }
+tokio.workspace = true
+futures.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tokio-util.workspace = true
+tokio-stream.workspace = true
+async-stream = "0.3.6"
+axum = "0.8.9"
+tower-http = { version = "0.7.1", features = ["fs", "trace", "cors"] }
+clap.workspace = true
+toml.workspace = true
+subtle = "2.6.1"
+# Built-in accounts: argon2id passwords, SHA-256 token hashes, PKCE, admin password prompt.
+argon2 = "0.6.0"
+sha2 = "0.11.2"
+base64 = "0.23.1"
+getrandom = "0.4.3"
+rpassword = "7.5.5"
+# Long-term project memory (memvid) and masking secrets out of what it stores.
+valerie-memory = { path = "../memory" }
+regex = "1.13.2"
+# The model gateway forwards to Anthropic / Google.
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "stream"] }
+
+[dev-dependencies]
+tower = { version = "0.5.3", features = ["util"] }
+http-body-util = "0.1.5"
+tokio = { workspace = true, features = ["test-util"] }
+tempfile = "3.27.0"

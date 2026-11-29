@@ -1,0 +1,39 @@
+# Advisories ignored by `cargo audit` (`just audit` and `.github/workflows/audit.yaml`).
+# Every entry must explain why it cannot be upgraded yet and why valerie is unaffected, and be
+# removed once the upstream dependency ships a patched release.
+
+[advisories]
+ignore = [
+    # All entries below come exclusively from `memvid-core 2.0.140` (the latest release on
+    # crates.io), which declares `calamine ^0.22`, `lopdf ^0.39`, `quick-xml ^0.31` and
+    # `zip ^7.1` as non-optional dependencies for its document-ingestion readers. `valerie-memory`
+    # only stores plain UTF-8 conversation turns and short facts (not PDFs, spreadsheets or
+    # OOXML/ZIP archives). Revisit and drop these once a newer `memvid-core` upgrades or gates
+    # those extractors behind features.
+
+    # lopdf 0.39.0 (fix >=0.42.0): stack overflow on deeply nested PDF objects; valerie never
+    # ingests PDF documents into memvid.
+    "RUSTSEC-2026-0187",
+
+    # quick-xml 0.30.0 (via calamine) and 0.31.0 (fix >=0.41.0): DoS in XML attribute and
+    # `NsReader` namespace parsing; only reachable through memvid's Office/spreadsheet readers.
+    "RUSTSEC-2026-0194",
+    "RUSTSEC-2026-0195",
+
+    # calamine 0.22.1 (fix >=0.38.0): panic/OOM in CFB/OLE2 spreadsheet parsing; only reachable
+    # through memvid's `.xls`/`.xlsx` readers.
+    "RUSTSEC-2026-0436",
+
+    # zip 0.6.6 (via calamine) and 7.4.0 (fix >=9.0.0 / >=9.0.5): archive extraction to disk
+    # (`ZipArchive::extract`, `ZipStreamReader`), WinZip AES (`aes-crypto` feature disabled),
+    # and legacy compression (`legacy-zip` feature disabled). Neither memvid-core nor calamine
+    # calls `extract()` or `ZipStreamReader`, and valerie never ingests ZIP/OOXML archives.
+    "RUSTSEC-2026-0367",
+    "RUSTSEC-2026-0368",
+    "RUSTSEC-2026-0369",
+    "RUSTSEC-2026-0429",
+    "RUSTSEC-2026-0545",
+    "RUSTSEC-2026-0546",
+    "RUSTSEC-2026-0547",
+    "RUSTSEC-2026-0548",
+]
