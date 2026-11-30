@@ -64,7 +64,7 @@ impl ObjectStore {
 
     /// Like [`ObjectStore::open`], rooted at `<warehouse>/<dir>/` instead. A memory
     /// configuration gives a fresh in-process store.
-    pub(crate) fn open_dir(cfg: &CatalogConfig, dir: &str) -> Result<Self, ObjectError> {
+    pub fn open_dir(cfg: &CatalogConfig, dir: &str) -> Result<Self, ObjectError> {
         match cfg {
             CatalogConfig::Memory => Ok(Self::memory()),
             CatalogConfig::S3 { warehouse, s3, .. } => {
@@ -275,10 +275,12 @@ fn bucket_and_root(warehouse: &str, dir: &str) -> Result<(String, String), Objec
         return Err(ObjectError::Warehouse(warehouse.to_owned()));
     }
     let path = path.trim_matches('/');
-    let root = if path.is_empty() {
-        format!("/{dir}/")
-    } else {
-        format!("/{path}/{dir}/")
+    let dir = dir.trim_matches('/');
+    let root = match (path.is_empty(), dir.is_empty()) {
+        (true, true) => "/".to_owned(),
+        (true, false) => format!("/{dir}/"),
+        (false, true) => format!("/{path}/"),
+        (false, false) => format!("/{path}/{dir}/"),
     };
     Ok((bucket.to_owned(), root))
 }
@@ -308,6 +310,11 @@ mod tests {
         assert_eq!(
             bucket_and_root("s3://w/test", CATALOG_DIR).unwrap().1,
             "/test/catalog/"
+        );
+        assert_eq!(bucket_and_root("s3://w", "auth").unwrap().1, "/auth/");
+        assert_eq!(
+            bucket_and_root("s3://w/test", "/auth/").unwrap().1,
+            "/test/auth/"
         );
     }
 

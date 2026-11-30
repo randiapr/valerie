@@ -2,7 +2,7 @@
 # Secrets are never read from this file: compose passes them from .env as env vars.
 
 listen = "0.0.0.0:8787"
-# The backend-data volume: catalog, accounts, workspaces, memory and the embedding model.
+# The backend-data volume: workspaces, memory and the embedding model.
 data_dir = "/data"
 # The dashboard build baked into the image (crates/backend/Dockerfile), served at /.
 dashboard_dir = "/dashboard"
@@ -12,7 +12,7 @@ model = "claude-opus-5-5"
 max_turns = 30
 
 [storage]
-# Catalog, tables and objects all in RustFS (no catalog database on the data volume).
+# Catalog, tables, objects and accounts all in RustFS (no local database on the data volume).
 catalog = "s3"
 # Must match VALERIE_WAREHOUSE_BUCKET, the bucket rustfs-init creates.
 warehouse = "s3://valerie-warehouse"

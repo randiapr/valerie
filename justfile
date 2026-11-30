@@ -74,7 +74,7 @@ test-linux *args:
         rust:1.100-trixie sh -c 'rustup toolchain install --profile minimal && exec cargo test "$@"' \
         sh {{ if args =~ '(^|\s)(-p|--package)(\s|=|$)' { "" } else { "--workspace" } }} "$@"
 
-# Storage round trips against RustFS: catalog, Iceberg tables, objects, conditional writes (start it with `just docker-rustfs-up` or `just native-rustfs`)
+# Storage round trips against RustFS: catalog, Iceberg tables, objects, conditional writes and accounts (start it with `just docker-rustfs-up` or `just native-rustfs`)
 [group('check')]
 test-rustfs: _require-env
     cargo test -p valerie-storage -- --ignored rustfs_
@@ -203,7 +203,7 @@ _license-eye *args:
 backend:
     cargo run -p valerie-backend
 
-# Accounts for `valerie login` (in config/valerie.toml's data_dir when present): `just users add you@example.com --name You`
+# Accounts for `valerie login` (stored on RustFS via config/valerie.toml): `just users add you@example.com --name You`
 [group('run')]
 [positional-arguments]
 users *args:
