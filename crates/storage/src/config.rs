@@ -115,6 +115,7 @@ const fn default_true() -> bool {
 }
 
 /// The S3 credentials from the environment.
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct S3Credentials {
     pub key_id: String,
     pub secret: String,
@@ -122,16 +123,56 @@ pub(crate) struct S3Credentials {
 
 impl S3Credentials {
     pub(crate) fn from_env() -> Result<Self, &'static str> {
-        let key_id = std::env::var(ENV_S3_ACCESS_KEY_ID).map_err(|_| ENV_S3_ACCESS_KEY_ID)?;
-        let secret =
-            std::env::var(ENV_S3_SECRET_ACCESS_KEY).map_err(|_| ENV_S3_SECRET_ACCESS_KEY)?;
-        Ok(Self { key_id, secret })
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, &'static str> {
+        let read = |name: &'static str| get(name).filter(|v| !v.is_empty()).ok_or(name);
+        Ok(Self {
+            key_id: read(ENV_S3_ACCESS_KEY_ID)?,
+            secret: read(ENV_S3_SECRET_ACCESS_KEY)?,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_or_missing_s3_credentials_are_rejected() {
+        assert_eq!(
+            S3Credentials::from_lookup(|_| None),
+            Err(ENV_S3_ACCESS_KEY_ID)
+        );
+        assert_eq!(
+            S3Credentials::from_lookup(|name| match name {
+                ENV_S3_ACCESS_KEY_ID => Some(String::new()),
+                ENV_S3_SECRET_ACCESS_KEY => Some("secret".to_owned()),
+                _ => None,
+            }),
+            Err(ENV_S3_ACCESS_KEY_ID)
+        );
+        assert_eq!(
+            S3Credentials::from_lookup(|name| match name {
+                ENV_S3_ACCESS_KEY_ID => Some("key".to_owned()),
+                ENV_S3_SECRET_ACCESS_KEY => Some(String::new()),
+                _ => None,
+            }),
+            Err(ENV_S3_SECRET_ACCESS_KEY)
+        );
+        assert_eq!(
+            S3Credentials::from_lookup(|name| match name {
+                ENV_S3_ACCESS_KEY_ID => Some("key".to_owned()),
+                ENV_S3_SECRET_ACCESS_KEY => Some("secret".to_owned()),
+                _ => None,
+            }),
+            Ok(S3Credentials {
+                key_id: "key".to_owned(),
+                secret: "secret".to_owned(),
+            })
+        );
+    }
 
     #[test]
     fn s3_catalog_and_its_old_sqlite_spelling() {

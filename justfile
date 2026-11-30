@@ -76,7 +76,19 @@ test-linux *args:
 
 # Storage round trips against RustFS: catalog, Iceberg tables, objects, conditional writes and accounts (start it with `just docker-rustfs-up` or `just native-rustfs`)
 [group('check')]
-test-rustfs: _require-env
+test-rustfs:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export VALERIE_S3_ACCESS_KEY_ID="${VALERIE_S3_ACCESS_KEY_ID:-${RUSTFS_ACCESS_KEY:-}}"
+    export VALERIE_S3_SECRET_ACCESS_KEY="${VALERIE_S3_SECRET_ACCESS_KEY:-${RUSTFS_SECRET_KEY:-}}"
+    : "${VALERIE_S3_ACCESS_KEY_ID:?set VALERIE_S3_ACCESS_KEY_ID (or RUSTFS_ACCESS_KEY) in .env}"
+    : "${VALERIE_S3_SECRET_ACCESS_KEY:?set VALERIE_S3_SECRET_ACCESS_KEY (or RUSTFS_SECRET_KEY) in .env}"
+    endpoint="${VALERIE_S3_ENDPOINT:-http://127.0.0.1:9000}"
+    if ! curl -fsS "${endpoint%/}/health" >/dev/null 2>&1; then
+        echo "RustFS is not reachable at $endpoint (start it with \`just native-rustfs\` or \`just docker-rustfs-up\`)" >&2
+        exit 1
+    fi
+    export VALERIE_TEST_WAREHOUSE="${VALERIE_TEST_WAREHOUSE:-s3://${VALERIE_WAREHOUSE_BUCKET:-valerie-warehouse}/test}"
     cargo test -p valerie-storage -- --ignored rustfs_
     cargo test -p valerie-backend --lib -- --ignored rustfs_round_trip
 
@@ -154,10 +166,12 @@ ci base="origin/main":
         run "test (on $(uname -s); start Docker to test on Linux like CI)" cargo test --workspace
     fi
     # The ignored RustFS round trips (CI's integration job) need RustFS and its credentials.
-    if [[ -n "${VALERIE_S3_ACCESS_KEY_ID:-}" ]] && curl -fsS http://127.0.0.1:9000/health >/dev/null 2>&1; then
+    s3_key="${VALERIE_S3_ACCESS_KEY_ID:-${RUSTFS_ACCESS_KEY:-}}"
+    s3_secret="${VALERIE_S3_SECRET_ACCESS_KEY:-${RUSTFS_SECRET_KEY:-}}"
+    if [[ -n "$s3_key" && -n "$s3_secret" ]] && curl -fsS http://127.0.0.1:9000/health >/dev/null 2>&1; then
         run rustfs just test-rustfs
     else
-        results+=("skip  rustfs (start RustFS with \`just docker-rustfs-up\`, VALERIE_S3_* in .env)")
+        results+=("skip  rustfs (start RustFS with \`just native-rustfs\` or \`just docker-rustfs-up\`, set VALERIE_S3_* or RUSTFS_* in .env)")
     fi
     # The CLI's Windows lint (CI's windows-latest job) needs a Windows host: its rustls
     # dependency builds C code, so it can't be cross-checked from macOS or Linux.
@@ -209,6 +223,8 @@ backend:
 users *args:
     #!/usr/bin/env bash
     set -euo pipefail
+    [[ -n "${VALERIE_S3_ACCESS_KEY_ID:-}" || -z "${RUSTFS_ACCESS_KEY:-}" ]] || export VALERIE_S3_ACCESS_KEY_ID="$RUSTFS_ACCESS_KEY"
+    [[ -n "${VALERIE_S3_SECRET_ACCESS_KEY:-}" || -z "${RUSTFS_SECRET_KEY:-}" ]] || export VALERIE_S3_SECRET_ACCESS_KEY="$RUSTFS_SECRET_KEY"
     config=()
     [[ -f {{ backend_config }} ]] && config=(--config {{ backend_config }})
     exec cargo run -q -p valerie-backend -- "${config[@]}" users "$@"
@@ -262,7 +278,11 @@ dashboard-serve:
 [group('native')]
 [positional-arguments]
 native-backend *args: incremental-guard
-    cargo run -p valerie-backend -- "$@"
+    #!/usr/bin/env bash
+    set -euo pipefail
+    [[ -n "${VALERIE_S3_ACCESS_KEY_ID:-}" || -z "${RUSTFS_ACCESS_KEY:-}" ]] || export VALERIE_S3_ACCESS_KEY_ID="$RUSTFS_ACCESS_KEY"
+    [[ -n "${VALERIE_S3_SECRET_ACCESS_KEY:-}" || -z "${RUSTFS_SECRET_KEY:-}" ]] || export VALERIE_S3_SECRET_ACCESS_KEY="$RUSTFS_SECRET_KEY"
+    exec cargo run -p valerie-backend -- "$@"
 
 # valerie (the CLI) from source: `just native-cli`, `just native-cli runs list`
 [group('native')]
@@ -358,8 +378,12 @@ docker-rustfs-up: _require-env
 # Backend on the host with everything on RustFS (catalog, tables, objects); starts Docker RustFS first
 [group('docker')]
 docker-backend-persist: docker-rustfs-up
-    @test -f {{ backend_config }} || { echo '{{ backend_config }} missing: run `just setup`' >&2; exit 1; }
-    cargo run -p valerie-backend -- --config {{ backend_config }}
+    #!/usr/bin/env bash
+    set -euo pipefail
+    test -f {{ backend_config }} || { echo '{{ backend_config }} missing: run `just setup`' >&2; exit 1; }
+    [[ -n "${VALERIE_S3_ACCESS_KEY_ID:-}" || -z "${RUSTFS_ACCESS_KEY:-}" ]] || export VALERIE_S3_ACCESS_KEY_ID="$RUSTFS_ACCESS_KEY"
+    [[ -n "${VALERIE_S3_SECRET_ACCESS_KEY:-}" || -z "${RUSTFS_SECRET_KEY:-}" ]] || export VALERIE_S3_SECRET_ACCESS_KEY="$RUSTFS_SECRET_KEY"
+    exec cargo run -p valerie-backend -- --config {{ backend_config }}
 
 # Follow the Docker RustFS logs
 [group('docker')]

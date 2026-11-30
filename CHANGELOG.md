@@ -38,6 +38,8 @@ and valerie adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 - `valerie-backend`: update live run token and cost totals in `RunSink::emit` in lockstep with
   publishing events to the hub, so live readers never see a `Usage` event ahead of the run's
   summary totals.
+- `valerie-storage`: treat empty `VALERIE_S3_ACCESS_KEY_ID` / `VALERIE_S3_SECRET_ACCESS_KEY`
+  environment variables as missing instead of passing empty credentials to OpenDAL.
 
 ## [0.1.0] - 2026-11-27
 
