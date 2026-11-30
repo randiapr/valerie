@@ -18,6 +18,7 @@ use valerie_backend::state::AppState;
 use valerie_backend::storage::{self, RunStore};
 use valerie_compression::Compressor;
 use valerie_core::Rtk;
+use valerie_types::Role;
 
 #[derive(Debug, Parser)]
 #[command(name = "valerie-backend", version, about = "valerie backend server")]
@@ -51,10 +52,18 @@ enum UsersCommand {
         email: String,
         #[arg(long)]
         name: String,
+        /// RBAC role (`admin`, `head`, `lead`, or `member`).
+        #[arg(long, default_value = "member")]
+        role: Role,
         #[arg(long)]
         password_stdin: bool,
     },
     List,
+    /// Update an account's RBAC role (`admin`, `head`, `lead`, or `member`).
+    SetRole {
+        email: String,
+        role: Role,
+    },
     /// Block sign-in and revoke the user's tokens.
     Disable {
         email: String,
@@ -113,19 +122,25 @@ async fn admin(cfg: &Config, command: Command) -> anyhow::Result<()> {
             UsersCommand::Add {
                 email,
                 name,
+                role,
                 password_stdin,
             } => {
                 let user = auth
-                    .add_user(&email, &name, &read_password(password_stdin)?)
+                    .add_user_with_role(&email, &name, &read_password(password_stdin)?, role)
                     .await?;
-                println!("created {} ({})", user.email, user.name);
+                println!("created {} ({}, {})", user.email, user.name, user.role);
             }
             UsersCommand::List => {
                 for u in auth.list_users().await? {
                     let state = if u.disabled { "disabled" } else { "active" };
-                    println!("{:<40} {:<8} {}", u.email, state, u.name);
+                    println!("{:<40} {:<8} {:<8} {}", u.email, u.role, state, u.name);
                 }
             }
+            UsersCommand::SetRole { email, role } => found(
+                auth.set_role(&email, role).await?,
+                &email,
+                &format!("role set to {role}"),
+            )?,
             UsersCommand::Disable { email } => {
                 found(auth.set_disabled(&email, true).await?, &email, "disabled")?
             }

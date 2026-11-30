@@ -27,7 +27,8 @@ use valerie_backend::storage::{self, CatalogConfig, RunStore, StorageConfig};
 use valerie_compression::{Compressor, Policy};
 use valerie_core::{AgentError, AgentSettings, EventSink, RunOutcome};
 use valerie_types::{
-    CreateSessionResponse, FinishSessionResponse, LlmStatus, RetrieveResponse, RunDetail,
+    CSRF_TOKEN_HEADER, CreateSessionResponse, FinishSessionResponse, LlmStatus, RetrieveResponse,
+    RunDetail,
 };
 
 const TOKEN: &str = "admin-token";
@@ -179,6 +180,33 @@ impl App {
         (status, body)
     }
 
+    async fn dashboard_get(&self, uri: &str) -> (StatusCode, String) {
+        let me = Request::get("/api/me")
+            .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+        let (_, headers, _) = self.send(me).await;
+        let cookie = headers
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .find_map(|v| v.to_str().ok()?.split(';').next().map(str::to_owned))
+            .expect("missing Set-Cookie");
+        let csrf = headers
+            .get(CSRF_TOKEN_HEADER)
+            .expect("missing x-csrf-token")
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let r = Request::get(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+            .header(header::COOKIE, cookie)
+            .header(CSRF_TOKEN_HEADER, csrf)
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, body) = self.send(r).await;
+        (status, body)
+    }
+
     async fn open(&self, model: &str) -> (StatusCode, String) {
         self.api("POST", "/api/sessions", serde_json::json!({"model": model}))
             .await
@@ -269,9 +297,7 @@ async fn gemini_calls_go_through_with_the_org_key_and_are_billed() {
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     a.store.flush().await.unwrap();
-    let (_, body) = a
-        .api("GET", &format!("/api/runs/{id}"), serde_json::json!({}))
-        .await;
+    let (_, body) = a.dashboard_get(&format!("/api/runs/{id}")).await;
     let run = serde_json::from_str::<RunDetail>(&body).unwrap().run;
     // Streamed: 1000 in (600 cached), 20 + 80 thinking out. One-shot: 50 in, 5 out.
     assert_eq!((run.input_tokens, run.output_tokens), (1_050, 105));

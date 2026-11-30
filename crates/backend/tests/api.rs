@@ -25,8 +25,8 @@ use valerie_backend::storage::{
 };
 use valerie_core::{AgentError, AgentSettings, EventSink, RunOutcome};
 use valerie_types::{
-    AgentEvent, CreateRunResponse, RunDetail, RunEvent, RunId, RunStatus, RunSummary, Usage,
-    UsageSummary,
+    AgentEvent, CSRF_TOKEN_HEADER, CreateRunResponse, RunDetail, RunEvent, RunId, RunStatus,
+    RunSummary, Usage, UsageSummary,
 };
 
 const TOKEN: &str = "test-token";
@@ -176,11 +176,46 @@ async fn app_with(store: Arc<dyn RunStore>) -> (Router, tempfile::TempDir, Arc<R
     (valerie_backend::api::router(state, None), dir, runs)
 }
 
-fn req(method: &str, uri: &str, body: Option<serde_json::Value>) -> Request<Body> {
+struct DashboardSession {
+    cookie: String,
+    csrf: String,
+}
+
+async fn open_dashboard_session(app: &Router) -> DashboardSession {
+    let me = Request::get("/api/me")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(me).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let cookie = resp
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .find_map(|v| v.to_str().ok()?.split(';').next().map(str::to_owned))
+        .expect("missing Set-Cookie");
+    let csrf = resp
+        .headers()
+        .get(CSRF_TOKEN_HEADER)
+        .expect("missing x-csrf-token")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    DashboardSession { cookie, csrf }
+}
+
+fn req(
+    session: &DashboardSession,
+    method: &str,
+    uri: &str,
+    body: Option<serde_json::Value>,
+) -> Request<Body> {
     let builder = Request::builder()
         .method(method)
         .uri(uri)
-        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"));
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header(header::COOKIE, &session.cookie)
+        .header(CSRF_TOKEN_HEADER, &session.csrf);
     match body {
         Some(b) => builder
             .header(header::CONTENT_TYPE, "application/json")
@@ -203,9 +238,18 @@ async fn send(app: &Router, r: Request<Body>) -> (StatusCode, Vec<u8>) {
     (status, body)
 }
 
-async fn wait_for_status(app: &Router, run_id: &str, want: RunStatus) -> RunDetail {
+async fn wait_for_status(
+    app: &Router,
+    session: &DashboardSession,
+    run_id: &str,
+    want: RunStatus,
+) -> RunDetail {
     for _ in 0..100 {
-        let (status, body) = send(app, req("GET", &format!("/api/runs/{run_id}"), None)).await;
+        let (status, body) = send(
+            app,
+            req(session, "GET", &format!("/api/runs/{run_id}"), None),
+        )
+        .await;
         if status == StatusCode::OK {
             let detail: RunDetail = serde_json::from_slice(&body).unwrap();
             if detail.run.status == want {
@@ -226,19 +270,36 @@ async fn health_needs_no_auth_but_api_does() {
     let no_token = Request::get("/api/runs").body(Body::empty()).unwrap();
     assert_eq!(send(&app, no_token).await.0, StatusCode::UNAUTHORIZED);
 
-    let query_token = Request::get(format!("/api/runs?token={TOKEN}"))
+    // Direct non-dashboard access to `/api/runs` and `/api/usage` is rejected (403), even
+    // with a valid Bearer or query token, until a dashboard session is established.
+    let direct_runs = Request::get(format!("/api/runs?token={TOKEN}"))
         .body(Body::empty())
         .unwrap();
-    assert_eq!(send(&app, query_token).await.0, StatusCode::OK);
+    assert_eq!(send(&app, direct_runs).await.0, StatusCode::FORBIDDEN);
+
+    let direct_usage = Request::get("/api/usage?days=7")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&app, direct_usage).await.0, StatusCode::FORBIDDEN);
+
+    // Accessing `/api/runs` via a dashboard session (cookie + x-csrf-token) succeeds.
+    let session = open_dashboard_session(&app).await;
+    assert_eq!(
+        send(&app, req(&session, "GET", "/api/runs", None)).await.0,
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]
 async fn run_lifecycle_end_to_end() {
     let (app, _dir) = app().await;
+    let session = open_dashboard_session(&app).await;
 
     let (status, body) = send(
         &app,
         req(
+            &session,
             "POST",
             "/api/runs",
             Some(serde_json::json!({"prompt": "check git status"})),
@@ -249,7 +310,7 @@ async fn run_lifecycle_end_to_end() {
     let CreateRunResponse { run_id } = serde_json::from_slice(&body).unwrap();
     let id = run_id.to_string();
 
-    let detail = wait_for_status(&app, &id, RunStatus::Succeeded).await;
+    let detail = wait_for_status(&app, &session, &id, RunStatus::Succeeded).await;
     let kinds: Vec<&str> = detail.events.iter().map(|e| e.event.kind()).collect();
     assert_eq!(
         kinds,
@@ -269,7 +330,7 @@ async fn run_lifecycle_end_to_end() {
     // reflects the stored copy with usage totals.
     let mut listed = None;
     for _ in 0..100 {
-        let (_, body) = send(&app, req("GET", "/api/runs", None)).await;
+        let (_, body) = send(&app, req(&session, "GET", "/api/runs", None)).await;
         let runs: Vec<RunSummary> = serde_json::from_slice(&body).unwrap();
         if let Some(r) = runs.into_iter().find(|r| {
             r.run_id == run_id && r.status == RunStatus::Succeeded && r.cost_micros == 10_800
@@ -283,29 +344,39 @@ async fn run_lifecycle_end_to_end() {
     assert_eq!(listed.input_tokens, 1_200);
 
     // SSE replays everything then sends `end`.
-    let (status, body) = send(&app, req("GET", &format!("/api/runs/{id}/events"), None)).await;
+    let (status, body) = send(
+        &app,
+        req(&session, "GET", &format!("/api/runs/{id}/events"), None),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     let text = String::from_utf8(body).unwrap();
     assert_eq!(text.matches("event: run_event").count(), 7);
     assert!(text.contains("event: end"));
     assert!(text.contains("rtk git status"));
 
-    let (status, body) = send(&app, req("GET", "/api/usage?days=7", None)).await;
+    let (status, body) = send(&app, req(&session, "GET", "/api/usage?days=7", None)).await;
     assert_eq!(status, StatusCode::OK);
     let usage: UsageSummary = serde_json::from_slice(&body).unwrap();
     assert_eq!(usage.total_cost_micros, 10_800);
 
     // Cancelling a finished run conflicts.
-    let (status, _) = send(&app, req("POST", &format!("/api/runs/{id}/cancel"), None)).await;
+    let (status, _) = send(
+        &app,
+        req(&session, "POST", &format!("/api/runs/{id}/cancel"), None),
+    )
+    .await;
     assert_eq!(status, StatusCode::CONFLICT);
 }
 
 #[tokio::test]
 async fn cancel_active_run() {
     let (app, _dir) = app().await;
+    let session = open_dashboard_session(&app).await;
     let (_, body) = send(
         &app,
         req(
+            &session,
             "POST",
             "/api/runs",
             Some(serde_json::json!({"prompt": "hang"})),
@@ -314,11 +385,15 @@ async fn cancel_active_run() {
     .await;
     let CreateRunResponse { run_id } = serde_json::from_slice(&body).unwrap();
     let id = run_id.to_string();
-    wait_for_status(&app, &id, RunStatus::Running).await;
+    wait_for_status(&app, &session, &id, RunStatus::Running).await;
 
-    let (status, _) = send(&app, req("POST", &format!("/api/runs/{id}/cancel"), None)).await;
+    let (status, _) = send(
+        &app,
+        req(&session, "POST", &format!("/api/runs/{id}/cancel"), None),
+    )
+    .await;
     assert_eq!(status, StatusCode::ACCEPTED);
-    wait_for_status(&app, &id, RunStatus::Cancelled).await;
+    wait_for_status(&app, &session, &id, RunStatus::Cancelled).await;
 }
 
 /// A finished run stays in memory until its final flush lands. Cancelling it in that window
@@ -331,9 +406,11 @@ async fn cancel_finished_run_before_flush_conflicts() {
         gate: gate.clone(),
     }))
     .await;
+    let session = open_dashboard_session(&app).await;
     let (_, body) = send(
         &app,
         req(
+            &session,
             "POST",
             "/api/runs",
             Some(serde_json::json!({"prompt": "check git status"})),
@@ -343,10 +420,10 @@ async fn cancel_finished_run_before_flush_conflicts() {
     let CreateRunResponse { run_id } = serde_json::from_slice(&body).unwrap();
     let id = run_id.to_string();
     // Served from memory: the flush is held, so the run is finished but still active.
-    wait_for_status(&app, &id, RunStatus::Succeeded).await;
+    wait_for_status(&app, &session, &id, RunStatus::Succeeded).await;
     assert_eq!(runs.active_count(), 1);
 
-    let cancel = || req("POST", &format!("/api/runs/{id}/cancel"), None);
+    let cancel = || req(&session, "POST", &format!("/api/runs/{id}/cancel"), None);
     let (status, body) = send(&app, cancel()).await;
     assert_eq!(
         status,
@@ -371,9 +448,11 @@ async fn cancel_finished_run_before_flush_conflicts() {
 #[tokio::test]
 async fn rejects_bad_input() {
     let (app, _dir) = app().await;
+    let session = open_dashboard_session(&app).await;
     let (status, _) = send(
         &app,
         req(
+            &session,
             "POST",
             "/api/runs",
             Some(serde_json::json!({"prompt": "  "})),
@@ -385,6 +464,7 @@ async fn rejects_bad_input() {
     let (status, _) = send(
         &app,
         req(
+            &session,
             "POST",
             "/api/runs",
             Some(serde_json::json!({"prompt": "x", "repo": "--upload-pack=evil"})),
@@ -395,9 +475,9 @@ async fn rejects_bad_input() {
 
     let missing = "/api/runs/0190a2f0-0000-7000-8000-000000000000";
     assert_eq!(
-        send(&app, req("GET", missing, None)).await.0,
+        send(&app, req(&session, "GET", missing, None)).await.0,
         StatusCode::NOT_FOUND
     );
-    let (status, _) = send(&app, req("GET", "/api/runs?status=bogus", None)).await;
+    let (status, _) = send(&app, req(&session, "GET", "/api/runs?status=bogus", None)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }

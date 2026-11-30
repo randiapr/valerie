@@ -19,6 +19,8 @@ pub enum AppError {
     #[error("not yours")]
     Forbidden,
     #[error("{0}")]
+    ForbiddenReason(String),
+    #[error("{0}")]
     Conflict(String),
     #[error(transparent)]
     Store(#[from] StoreError),
@@ -67,7 +69,7 @@ impl IntoResponse for AppError {
         let status = match &self {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::NotFound => StatusCode::NOT_FOUND,
-            Self::Forbidden => StatusCode::FORBIDDEN,
+            Self::Forbidden | Self::ForbiddenReason(_) => StatusCode::FORBIDDEN,
             Self::Conflict(_) => StatusCode::CONFLICT,
             Self::Store(e) => {
                 tracing::error!(error = %e, "storage error");

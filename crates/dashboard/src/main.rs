@@ -1,15 +1,23 @@
 // Copyright 2026 Randi Apriansyah
 // SPDX-License-Identifier: Apache-2.0
 
-//! valerie dashboard: runs, live run detail, usage.
+//! valerie dashboard: feature-first MVVM app with login, responsive RBAC sidebar, runs, live
+//! run timeline, and usage analytics.
 
-mod api;
-mod pages;
+mod features;
+mod model;
 mod ui;
 
 use leptos::prelude::*;
-use leptos_router::components::{A, Route, Router, Routes};
+use leptos_router::components::{Route, Router, Routes};
 use leptos_router::path;
+use valerie_types::Permission;
+
+use crate::features::auth::view::{LoginPage, RequirePermission};
+use crate::features::auth::viewmodel::AuthSession;
+use crate::features::run::view::RunPage;
+use crate::features::runs::view::RunsPage;
+use crate::features::usage::view::UsagePage;
 
 fn main() {
     console_error_panic_hook::set_once();
@@ -18,54 +26,43 @@ fn main() {
 
 #[component]
 fn App() -> impl IntoView {
+    let auth = AuthSession::new();
+    provide_context(auth);
+    auth.bootstrap();
+
     view! {
         <Router>
-            <NavBar />
-            <main class="max-w-6xl mx-auto px-4 py-6 md:px-6">
-                <Routes fallback=|| view! { <p class="text-base-content/60">"Page not found."</p> }>
-                    <Route path=path!("/") view=pages::runs::RunsPage />
-                    <Route path=path!("/runs/:id") view=pages::run::RunPage />
-                    <Route path=path!("/usage") view=pages::usage::UsagePage />
-                </Routes>
-            </main>
-        </Router>
-    }
-}
-
-#[component]
-fn NavBar() -> impl IntoView {
-    let (token, set_token) = signal(api::token());
-    let (saved, set_saved) = signal(false);
-    view! {
-        <div class="navbar bg-base-100 border-b border-base-300 px-4 md:px-6">
-            <div class="navbar-start gap-2">
-                <A href="/" attr:class="text-lg font-semibold tracking-tight">"Valerie"</A>
-                <div role="tablist" class="tabs tabs-sm ml-4">
-                    <A href="/" attr:class="tab" attr:role="tab">"Runs"</A>
-                    <A href="/usage" attr:class="tab" attr:role="tab">"Usage"</A>
-                </div>
-            </div>
-            <div class="navbar-end gap-2">
-                <input
-                    type="password"
-                    placeholder="API token"
-                    class="input input-sm w-36 md:w-56"
-                    prop:value=token
-                    on:input=move |ev| {
-                        set_token.set(event_target_value(&ev));
-                        set_saved.set(false);
+            <Routes fallback=|| view! {
+                <RequirePermission>
+                    <p class="text-base-content/60">"Page not found."</p>
+                </RequirePermission>
+            }>
+                <Route path=path!("/login") view=LoginPage />
+                <Route
+                    path=path!("/")
+                    view=|| view! {
+                        <RequirePermission permission=Permission::RunsRead>
+                            <RunsPage />
+                        </RequirePermission>
                     }
                 />
-                <button
-                    class="btn btn-sm"
-                    on:click=move |_| {
-                        api::set_token(&token.get_untracked());
-                        set_saved.set(true);
+                <Route
+                    path=path!("/runs/:id")
+                    view=|| view! {
+                        <RequirePermission permission=Permission::RunsRead>
+                            <RunPage />
+                        </RequirePermission>
                     }
-                >
-                    {move || if saved.get() { "Saved" } else { "Save" }}
-                </button>
-            </div>
-        </div>
+                />
+                <Route
+                    path=path!("/usage")
+                    view=|| view! {
+                        <RequirePermission permission=Permission::UsageRead>
+                            <UsagePage />
+                        </RequirePermission>
+                    }
+                />
+            </Routes>
+        </Router>
     }
 }

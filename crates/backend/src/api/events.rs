@@ -8,14 +8,17 @@
 use std::convert::Infallible;
 use std::time::Duration;
 
+use axum::Extension;
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use futures::Stream;
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
-use valerie_types::{AgentEvent, RunEvent, RunId};
+use valerie_types::{AgentEvent, Permission, RunEvent, RunId};
 
+use super::auth::require_permission;
+use crate::auth::Principal;
 use crate::error::AppError;
 use crate::state::AppState;
 
@@ -38,10 +41,12 @@ fn is_terminal(ev: &RunEvent) -> bool {
 
 pub async fn stream(
     State(state): State<AppState>,
+    Extension(caller): Extension<Principal>,
     Path(id): Path<RunId>,
     Query(p): Query<Params>,
     headers: HeaderMap,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, AppError> {
+    require_permission(&caller, Permission::RunsRead)?;
     let resume = headers
         .get("last-event-id")
         .and_then(|v| v.to_str().ok())

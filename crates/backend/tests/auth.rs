@@ -21,7 +21,10 @@ use valerie_backend::runner::{Executor, RunManager, RunnerConfig};
 use valerie_backend::state::AppState;
 use valerie_backend::storage::{self, CatalogConfig, RunStore, StorageConfig};
 use valerie_core::{AgentError, AgentSettings, EventSink, RunOutcome};
-use valerie_types::{CliTokenResponse, CreateSessionResponse, Me, RunSummary};
+use valerie_types::{
+    CSRF_TOKEN_HEADER, CliTokenResponse, CreateRunResponse, CreateSessionResponse,
+    DashboardLoginResponse, Me, Permission, Role, RunSummary, UserProfile,
+};
 
 const ADMIN: &str = "admin-token";
 const ALICE_PW: &str = "alice long password";
@@ -375,9 +378,37 @@ async fn users_only_reach_their_own_sessions() {
     // The session is recorded under the logged-in user, whatever the client claims.
     let record = a.store.run_record(run_id).await.unwrap().unwrap();
     assert_eq!(record.actor.as_deref(), Some("alice@example.com"));
+    // Direct non-dashboard GET /api/runs (Bearer only, no dashboard session) is rejected.
+    assert_eq!(
+        send(
+            &a.router,
+            with_token("GET", "/api/runs", &alice, serde_json::json!({})),
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    // Through a dashboard session (bootstrapped via /api/me), /api/runs succeeds.
+    let (_, me_headers, _) = send(
+        &a.router,
+        with_token("GET", "/api/me", &alice, serde_json::json!({})),
+    )
+    .await;
+    let alice_cookie = cookie_pair(&me_headers);
+    let alice_csrf = me_headers
+        .get(CSRF_TOKEN_HEADER)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
     let (_, _, body) = send(
         &a.router,
-        with_token("GET", "/api/runs", &alice, serde_json::json!({})),
+        Request::get("/api/runs")
+            .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+            .header(header::COOKIE, &alice_cookie)
+            .header(CSRF_TOKEN_HEADER, &alice_csrf)
+            .body(Body::empty())
+            .unwrap(),
     )
     .await;
     let runs: Vec<RunSummary> = serde_json::from_str(&body).unwrap();
@@ -449,9 +480,18 @@ async fn logout_disable_and_lockout() {
 #[tokio::test]
 async fn auth_is_off_only_without_an_admin_token_and_accounts() {
     let open = app(None, false).await;
-    let (status, _, body) = send(&open.router, get("/api/me")).await;
+    let (status, headers, body) = send(&open.router, get("/api/me")).await;
     assert_eq!(status, StatusCode::OK);
     assert!(!serde_json::from_str::<Me>(&body).unwrap().admin);
+    assert!(
+        headers.get(CSRF_TOKEN_HEADER).is_none(),
+        "anonymous /api/me must not establish a dashboard CSRF session"
+    );
+    assert_eq!(
+        send(&open.router, get("/api/runs")).await.0,
+        StatusCode::FORBIDDEN,
+        "anonymous callers cannot access dashboard /api/runs"
+    );
 
     // The first account switches auth on, with no restart.
     open.auth
@@ -468,4 +508,246 @@ async fn auth_is_off_only_without_an_admin_token_and_accounts() {
         send(&admin_only.router, get("/api/me")).await.0,
         StatusCode::UNAUTHORIZED
     );
+}
+
+fn cookie_pair(headers: &HeaderMap) -> String {
+    headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .find_map(|v| v.to_str().ok()?.split(';').next().map(str::to_owned))
+        .expect("expected Set-Cookie header")
+}
+
+async fn dashboard_login(
+    router: &Router,
+    email: &str,
+    password: &str,
+) -> (String, String, String, DashboardLoginResponse) {
+    let req = Request::post("/api/auth/login")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::json!({"email": email, "password": password}).to_string(),
+        ))
+        .unwrap();
+    let (status, headers, body) = send(router, req).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let cookie = cookie_pair(&headers);
+    let csrf = headers
+        .get(CSRF_TOKEN_HEADER)
+        .expect("missing x-csrf-token response header")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let parsed: DashboardLoginResponse = serde_json::from_str(&body).unwrap();
+    let from_header = UserProfile::from_header_json(&csrf).unwrap();
+    assert_eq!(from_header, parsed.profile);
+    (parsed.token.clone(), cookie, csrf, parsed)
+}
+
+#[tokio::test]
+async fn dashboard_login_tower_sessions_csrf_and_logout() {
+    let a = app(Some(ADMIN), true).await;
+
+    // Wrong password -> 401.
+    let bad = Request::post("/api/auth/login")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::json!({"email": "alice@example.com", "password": "wrong password"})
+                .to_string(),
+        ))
+        .unwrap();
+    assert_eq!(send(&a.router, bad).await.0, StatusCode::UNAUTHORIZED);
+
+    // Valid dashboard login -> issues vlr_ token, session cookie, and x-csrf-token JSON profile.
+    let (token, cookie, csrf, resp) =
+        dashboard_login(&a.router, "alice@example.com", ALICE_PW).await;
+    assert_eq!(resp.profile.role, Role::Member);
+    assert_eq!(
+        resp.profile.permissions,
+        vec![Permission::RunsRead, Permission::RunsCreate]
+    );
+    assert!(cookie.starts_with("valerie.sid="));
+
+    // Direct non-dashboard access (valid Bearer token, no session cookie / x-csrf-token) -> 403.
+    let direct_get = Request::get("/api/runs")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&a.router, direct_get).await.0, StatusCode::FORBIDDEN);
+
+    // Browser address-bar navigation (has session cookie, no x-csrf-token header) -> 403.
+    let cookie_only_get = Request::get("/api/runs")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::COOKIE, &cookie)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        send(&a.router, cookie_only_get).await.0,
+        StatusCode::FORBIDDEN
+    );
+
+    // Mutating request with session cookie WITHOUT x-csrf-token -> 403 (CSRF defense).
+    let missing_csrf = Request::post("/api/runs")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::COOKIE, &cookie)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"prompt":"hello"}"#))
+        .unwrap();
+    assert_eq!(send(&a.router, missing_csrf).await.0, StatusCode::FORBIDDEN);
+
+    // Mutating request with tampered x-csrf-token (role escalation) -> 403.
+    let escalated = UserProfile::for_role(
+        Some("alice@example.com".into()),
+        Some("Alice".into()),
+        Role::Admin,
+    )
+    .to_header_json();
+    let tampered = Request::post("/api/runs")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::COOKIE, &cookie)
+        .header(CSRF_TOKEN_HEADER, escalated)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"prompt":"hello"}"#))
+        .unwrap();
+    assert_eq!(send(&a.router, tampered).await.0, StatusCode::FORBIDDEN);
+
+    // Malformed x-csrf-token -> 403.
+    let malformed = Request::get("/api/runs")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::COOKIE, &cookie)
+        .header(CSRF_TOKEN_HEADER, "not-json")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&a.router, malformed).await.0, StatusCode::FORBIDDEN);
+
+    // Matching session cookie + x-csrf-token succeeds.
+    let ok_create = Request::post("/api/runs")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::COOKIE, &cookie)
+        .header(CSRF_TOKEN_HEADER, &csrf)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"prompt":"hello"}"#))
+        .unwrap();
+    assert_eq!(send(&a.router, ok_create).await.0, StatusCode::CREATED);
+
+    // Logout flushes session and revokes the vlr_ token.
+    let logout = Request::post("/api/auth/logout")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::COOKIE, &cookie)
+        .header(CSRF_TOKEN_HEADER, &csrf)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&a.router, logout).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(
+        send(
+            &a.router,
+            with_token("GET", "/api/me", &token, serde_json::json!({}))
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn rbac_enforces_admin_head_lead_member_hierarchy() {
+    let a = app(Some(ADMIN), false).await;
+    let pw = "hierarchy long password";
+    for (email, name, role) in [
+        ("member@example.com", "M", Role::Member),
+        ("other@example.com", "O", Role::Member),
+        ("lead@example.com", "L", Role::Lead),
+        ("head@example.com", "H", Role::Head),
+        ("admin@example.com", "A", Role::Admin),
+    ] {
+        a.auth
+            .add_user_with_role(email, name, pw, role)
+            .await
+            .unwrap();
+    }
+
+    let (member_tok, member_cookie, member_csrf, _) =
+        dashboard_login(&a.router, "member@example.com", pw).await;
+    let (other_tok, other_cookie, other_csrf, _) =
+        dashboard_login(&a.router, "other@example.com", pw).await;
+    let (lead_tok, lead_cookie, lead_csrf, _) =
+        dashboard_login(&a.router, "lead@example.com", pw).await;
+    let (head_tok, head_cookie, head_csrf, _) =
+        dashboard_login(&a.router, "head@example.com", pw).await;
+    let (admin_tok, admin_cookie, admin_csrf, _) =
+        dashboard_login(&a.router, "admin@example.com", pw).await;
+
+    // GET /api/me returns x-csrf-token matching each role (including shared admin token).
+    let (status, headers, body) = send(
+        &a.router,
+        with_token("GET", "/api/me", ADMIN, serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let admin_me: Me = serde_json::from_str(&body).unwrap();
+    assert!(admin_me.admin);
+    assert_eq!(admin_me.role, Role::Admin);
+    let me_csrf =
+        UserProfile::from_header_json(headers.get(CSRF_TOKEN_HEADER).unwrap().to_str().unwrap())
+            .unwrap();
+    assert_eq!(me_csrf.role, Role::Admin);
+    assert!(me_csrf.has_permission(Permission::UsersManage));
+
+    // Member creates a run -> recorded under member@example.com.
+    let create = Request::post("/api/runs")
+        .header(header::AUTHORIZATION, format!("Bearer {member_tok}"))
+        .header(header::COOKIE, &member_cookie)
+        .header(CSRF_TOKEN_HEADER, &member_csrf)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"prompt":"member task"}"#))
+        .unwrap();
+    let (status, _, body) = send(&a.router, create).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let CreateRunResponse { run_id } = serde_json::from_str(&body).unwrap();
+
+    // Another member cannot cancel member's run -> 403.
+    let other_cancel = Request::post(format!("/api/runs/{run_id}/cancel"))
+        .header(header::AUTHORIZATION, format!("Bearer {other_tok}"))
+        .header(header::COOKIE, &other_cookie)
+        .header(CSRF_TOKEN_HEADER, &other_csrf)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&a.router, other_cancel).await.0, StatusCode::FORBIDDEN);
+
+    // Lead CAN attempt cancel of member's run (reaches cancel handler: 202 or 409, never 403).
+    let lead_cancel = Request::post(format!("/api/runs/{run_id}/cancel"))
+        .header(header::AUTHORIZATION, format!("Bearer {lead_tok}"))
+        .header(header::COOKIE, &lead_cookie)
+        .header(CSRF_TOKEN_HEADER, &lead_csrf)
+        .body(Body::empty())
+        .unwrap();
+    let lead_cancel_status = send(&a.router, lead_cancel).await.0;
+    assert!(
+        matches!(
+            lead_cancel_status,
+            StatusCode::ACCEPTED | StatusCode::CONFLICT
+        ),
+        "expected lead to pass RBAC on cancel, got {lead_cancel_status}"
+    );
+
+    // Usage analytics: denied to member & lead (403), allowed to head & admin (200).
+    for (tok, cookie, csrf, expected) in [
+        (
+            &member_tok,
+            &member_cookie,
+            &member_csrf,
+            StatusCode::FORBIDDEN,
+        ),
+        (&lead_tok, &lead_cookie, &lead_csrf, StatusCode::FORBIDDEN),
+        (&head_tok, &head_cookie, &head_csrf, StatusCode::OK),
+        (&admin_tok, &admin_cookie, &admin_csrf, StatusCode::OK),
+    ] {
+        let req = Request::get("/api/usage?days=7")
+            .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+            .header(header::COOKIE, cookie)
+            .header(CSRF_TOKEN_HEADER, csrf)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(send(&a.router, req).await.0, expected);
+    }
 }

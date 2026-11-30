@@ -26,8 +26,8 @@ use valerie_backend::storage::{self, CatalogConfig, RunStore, StorageConfig};
 use valerie_compression::{Compressor, Policy};
 use valerie_core::{AgentError, AgentSettings, EventSink, RunOutcome};
 use valerie_types::{
-    CreateSessionResponse, FinishSessionResponse, RetrieveResponse, RunSource, RunStatus,
-    RunSummary, UsageSummary,
+    CSRF_TOKEN_HEADER, CreateSessionResponse, FinishSessionResponse, RetrieveResponse, RunSource,
+    RunStatus, RunSummary, UsageSummary,
 };
 
 const TOKEN: &str = "valerie-token";
@@ -199,6 +199,28 @@ fn api(method: &str, uri: &str, body: serde_json::Value) -> Request<Body> {
         .unwrap()
 }
 
+async fn dashboard_get(app: &Router, uri: &str) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let (_, headers, _) = send(app, api("GET", "/api/me", serde_json::json!({}))).await;
+    let cookie = headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .find_map(|v| v.to_str().ok()?.split(';').next().map(str::to_owned))
+        .expect("missing Set-Cookie");
+    let csrf = headers
+        .get(CSRF_TOKEN_HEADER)
+        .expect("missing x-csrf-token")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let req = Request::get(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header(header::COOKIE, cookie)
+        .header(CSRF_TOKEN_HEADER, csrf)
+        .body(Body::empty())
+        .unwrap();
+    send(app, req).await
+}
+
 fn messages(session: &str, key: &str, body: serde_json::Value) -> Request<Body> {
     Request::post(format!("/llm/sessions/{session}/anthropic/v1/messages"))
         .header("x-api-key", key)
@@ -290,12 +312,12 @@ async fn session_streams_through_the_gateway_with_the_org_key() {
     assert_eq!(finished.rtk, None, "nothing was compressed");
 
     // The call's usage is on the session: 1000 uncached + 2000 cache-read in, 100 out.
-    let (_, _, body) = send(&app, api("GET", "/api/usage?days=1", serde_json::json!({}))).await;
+    let (_, _, body) = dashboard_get(&app, "/api/usage?days=1").await;
     let usage: UsageSummary = serde_json::from_slice(&body).unwrap();
     let opus = (1000 * 4) + (2000 / 5) + (100 * 20);
     assert_eq!(usage.total_cost_micros, opus);
 
-    let (_, _, body) = send(&app, api("GET", "/api/runs", serde_json::json!({}))).await;
+    let (_, _, body) = dashboard_get(&app, "/api/runs").await;
     let runs: Vec<RunSummary> = serde_json::from_slice(&body).unwrap();
     let run = runs
         .iter()
@@ -336,7 +358,7 @@ async fn non_streamed_calls_record_usage() {
         ),
     )
     .await;
-    let (_, _, body) = send(&app, api("GET", "/api/usage?days=1", serde_json::json!({}))).await;
+    let (_, _, body) = dashboard_get(&app, "/api/usage?days=1").await;
     let usage: UsageSummary = serde_json::from_slice(&body).unwrap();
     assert_eq!(usage.total_cost_micros, 10 * 4 + 5 * 20);
 }
@@ -580,7 +602,7 @@ async fn compression_shortens_shell_output_but_never_read_results() {
         "{rtk:?}"
     );
 
-    let (_, _, body) = send(&app, api("GET", "/api/usage?days=1", serde_json::json!({}))).await;
+    let (_, _, body) = dashboard_get(&app, "/api/usage?days=1").await;
     let usage: UsageSummary = serde_json::from_slice(&body).unwrap();
     assert_eq!(usage.rtk_saved_tokens, rtk.saved_tokens);
     assert_eq!(usage.rtk_commands, 2);
@@ -622,7 +644,7 @@ async fn abandoned_sessions_are_closed() {
         send(&app, messages(&id, TOKEN, call(true))).await.0,
         StatusCode::NOT_FOUND
     );
-    let (_, _, body) = send(&app, api("GET", "/api/runs", serde_json::json!({}))).await;
+    let (_, _, body) = dashboard_get(&app, "/api/runs").await;
     let runs: Vec<RunSummary> = serde_json::from_slice(&body).unwrap();
     let run = runs.iter().find(|r| r.run_id.to_string() == id).unwrap();
     assert_eq!(run.status, RunStatus::Failed);
