@@ -24,13 +24,13 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use rustyline::DefaultEditor;
 use rustyline::error::ReadlineError;
 use tokio_util::sync::CancellationToken;
 use valerie_core::{AgentError, AgentSettings, EventSink, Provider, Rtk, Services, Session};
 use valerie_types::{AgentEvent, CreateSessionRequest, FinishSessionRequest, RunId, RunStatus};
 
 use crate::client::Client;
+use crate::complete::{self, LineEditor, MenuHandle, Mode};
 use crate::memory::{Memory, project_for};
 use crate::outputs::Outputs;
 use crate::render::{Printer, say};
@@ -241,7 +241,7 @@ pub async fn run(opts: Options, mut screen: Screen) -> anyhow::Result<()> {
 
     let mut last = (RunStatus::Succeeded, None);
     loop {
-        let line = match lines.read("> ", &shutdown.token).await? {
+        let line = match lines.read("> ", Mode::Session, &shutdown.token).await? {
             Read::Line(line) => line,
             // Ctrl-C at the prompt: nothing is running, so just offer a fresh line.
             Read::Interrupted => continue,
@@ -466,18 +466,20 @@ pub enum Read {
 /// blocking thread so a SIGHUP/SIGTERM isn't stuck behind a readline.
 pub struct Lines {
     /// `None` while a readline abandoned on shutdown still holds it.
-    editor: Option<DefaultEditor>,
+    editor: Option<LineEditor>,
+    menu: MenuHandle,
     history: Option<PathBuf>,
 }
 
 impl Lines {
     fn open(history: Option<PathBuf>) -> anyhow::Result<Self> {
-        let mut editor = DefaultEditor::new()?;
+        let (mut editor, menu) = complete::editor()?;
         if let Some(h) = &history {
             let _ = editor.load_history(h);
         }
         Ok(Self {
             editor: Some(editor),
+            menu,
             history,
         })
     }
@@ -485,11 +487,13 @@ impl Lines {
     pub async fn read(
         &mut self,
         prompt: &'static str,
+        mode: Mode,
         shutdown: &CancellationToken,
     ) -> anyhow::Result<Read> {
         let Some(mut ed) = self.editor.take() else {
             return Ok(Read::Shutdown);
         };
+        self.menu.reset(mode);
         let read = tokio::task::spawn_blocking(move || {
             let line = ed.readline(prompt);
             (ed, line)
