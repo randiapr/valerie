@@ -13,12 +13,15 @@
 use axum::Form;
 use axum::Json;
 use axum::extract::{Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use serde::Deserialize;
-use valerie_types::{CliTokenRequest, CliTokenResponse, Me};
+use tower_sessions::Session;
+use valerie_types::{
+    CliTokenRequest, CliTokenResponse, DashboardLoginRequest, DashboardLoginResponse, Me, Role,
+};
 
-use super::auth::bearer;
+use super::auth::{bearer, csrf_header, save_session_csrf};
 use crate::auth::{DEFAULT_TOKEN_TTL, Principal, normalize_email, secret};
 use crate::state::AppState;
 
@@ -287,25 +290,153 @@ pub async fn revoke(State(state): State<AppState>, headers: HeaderMap) -> Status
     }
 }
 
-/// `GET /api/me`.
-pub async fn me(axum::Extension(p): axum::Extension<Principal>) -> Json<Me> {
-    Json(match p {
+/// `POST /api/auth/login`: dashboard email + password login. Saves `x-csrf-token` (JSON user
+/// profile with permissions) in `tower-sessions` and returns it in the `x-csrf-token` header.
+pub async fn dashboard_login(
+    State(state): State<AppState>,
+    session: Session,
+    Json(req): Json<DashboardLoginRequest>,
+) -> Response {
+    let key = normalize_email(&req.email).unwrap_or_else(|_| req.email.trim().to_lowercase());
+    if let Some(wait) = state.login.locked_for(&key) {
+        let message = format!(
+            "Too many failed sign-ins. Try again in {} seconds.",
+            wait.as_secs().max(1)
+        );
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": message })),
+        )
+            .into_response();
+    }
+    let user = match state.auth.check_password(&req.email, &req.password).await {
+        Ok(Some(user)) => user,
+        Ok(None) => {
+            state.login.failed(&key);
+            tracing::info!(email = %key, "failed dashboard sign-in");
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": "Wrong email or password." })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "dashboard sign-in failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "sign-in failed" })),
+            )
+                .into_response();
+        }
+    };
+    state.login.succeeded(&key);
+    let (token, expires_at) = match state
+        .auth
+        .issue_token(&user, "dashboard", DEFAULT_TOKEN_TTL)
+        .await
+    {
+        Ok(pair) => pair,
+        Err(e) => {
+            tracing::error!(error = %e, "issuing dashboard token failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "sign-in failed" })),
+            )
+                .into_response();
+        }
+    };
+
+    let profile = Principal::User(user).profile();
+    if let Err(e) = session.cycle_id().await {
+        tracing::error!(error = %e, "cycling session id failed");
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    let Ok(csrf_json) = save_session_csrf(&session, &profile).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    (
+        StatusCode::OK,
+        [
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            csrf_header(&csrf_json),
+        ],
+        Json(DashboardLoginResponse {
+            token,
+            profile,
+            expires_at,
+        }),
+    )
+        .into_response()
+}
+
+/// `POST /api/auth/logout`: flushes the `tower-sessions` CSRF state and revokes any `vlr_` token.
+pub async fn dashboard_logout(
+    State(state): State<AppState>,
+    session: Session,
+    headers: HeaderMap,
+) -> StatusCode {
+    if let Err(e) = session.flush().await {
+        tracing::warn!(error = %e, "flushing dashboard session failed");
+    }
+    if let Some(token) = bearer(&headers).filter(|t| t.starts_with("vlr_"))
+        && let Err(e) = state.auth.revoke_token(token).await
+    {
+        tracing::error!(error = %e, "revoking dashboard token failed");
+        return StatusCode::INTERNAL_SERVER_ERROR;
+    }
+    StatusCode::NO_CONTENT
+}
+
+/// `GET /api/me`. For authenticated principals (`Admin` or `User`), saves/refreshes
+/// `x-csrf-token` in `tower-sessions` and returns it as a response header. `Anonymous` (auth
+/// off) never establishes a dashboard session.
+pub async fn me(session: Session, axum::Extension(p): axum::Extension<Principal>) -> Response {
+    if matches!(p, Principal::Anonymous) {
+        let profile = p.profile();
+        return (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+            Json(Me {
+                email: None,
+                name: None,
+                admin: false,
+                role: profile.role,
+                permissions: profile.permissions,
+            }),
+        )
+            .into_response();
+    }
+
+    let profile = p.profile();
+    let Ok(csrf_json) = save_session_csrf(&session, &profile).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let body = match p {
         Principal::User(u) => Me {
             email: Some(u.email),
             name: Some(u.name),
-            admin: false,
+            admin: u.role == Role::Admin,
+            role: profile.role,
+            permissions: profile.permissions,
         },
         Principal::Admin => Me {
             email: None,
             name: None,
             admin: true,
+            role: profile.role,
+            permissions: profile.permissions,
         },
-        Principal::Anonymous => Me {
-            email: None,
-            name: None,
-            admin: false,
-        },
-    })
+        Principal::Anonymous => unreachable!(),
+    };
+    (
+        StatusCode::OK,
+        [
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            csrf_header(&csrf_json),
+        ],
+        Json(body),
+    )
+        .into_response()
 }
 
 #[cfg(test)]

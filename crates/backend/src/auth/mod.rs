@@ -32,6 +32,7 @@ use futures::future::try_join_all;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use valerie_storage::{CatalogConfig, ObjectError, ObjectStore};
+use valerie_types::{Permission, Role, UserProfile};
 
 pub use limiter::LoginLimiter;
 
@@ -67,6 +68,7 @@ pub struct User {
     pub email: String,
     pub name: String,
     pub disabled: bool,
+    pub role: Role,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -105,6 +107,28 @@ impl Principal {
             Self::User(u) => actor == Some(u.email.as_str()),
         }
     }
+
+    /// Effective RBAC role (`admin > head > lead > member`).
+    pub fn role(&self) -> Role {
+        match self {
+            Self::Admin | Self::Anonymous => Role::Admin,
+            Self::User(u) => u.role,
+        }
+    }
+
+    pub fn has_permission(&self, perm: Permission) -> bool {
+        self.role().has_permission(perm)
+    }
+
+    /// Authoritative user profile and permissions serialized into `x-csrf-token`.
+    pub fn profile(&self) -> UserProfile {
+        match self {
+            Self::User(u) => {
+                UserProfile::for_role(Some(u.email.clone()), Some(u.name.clone()), u.role)
+            }
+            Self::Admin | Self::Anonymous => UserProfile::for_role(None, None, Role::Admin),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,6 +138,8 @@ struct UserDoc {
     password_hash: String,
     disabled: bool,
     created_at: i64,
+    #[serde(default)]
+    role: Role,
     /// Incremented whenever all of the user's tokens are revoked (disable, password reset,
     /// `tokens revoke`). Any token whose `generation < token_generation` is treated as revoked
     /// immediately, even before its own object is updated.
@@ -127,6 +153,7 @@ impl UserDoc {
             email: self.email.clone(),
             name: self.name.clone(),
             disabled: self.disabled,
+            role: self.role,
         }
     }
 }
@@ -443,6 +470,17 @@ impl AuthStore {
     }
 
     pub async fn add_user(&self, email: &str, name: &str, password: &str) -> Result<User> {
+        self.add_user_with_role(email, name, password, Role::Member)
+            .await
+    }
+
+    pub async fn add_user_with_role(
+        &self,
+        email: &str,
+        name: &str,
+        password: &str,
+        role: Role,
+    ) -> Result<User> {
         let email = normalize_email(email)?;
         check_password_strength(password)?;
         let name = name.trim().to_owned();
@@ -456,6 +494,7 @@ impl AuthStore {
             password_hash,
             disabled: false,
             created_at: now(),
+            role,
             token_generation: 0,
         };
         let key = user_key(&email);
@@ -465,6 +504,19 @@ impl AuthStore {
             )));
         }
         Ok(doc.to_user())
+    }
+
+    /// Updates an account's RBAC role. Returns false for an unknown email.
+    pub async fn set_role(&self, email: &str, role: Role) -> Result<bool> {
+        let email = normalize_email(email)?;
+        let key = user_key(&email);
+        let updated = self
+            .cas_update::<UserDoc, _, _>(&key, |doc| {
+                doc.role = role;
+                CasAction::Write(())
+            })
+            .await?;
+        Ok(updated.is_some())
     }
 
     pub async fn list_users(&self) -> Result<Vec<User>> {
@@ -986,6 +1038,7 @@ mod tests {
             email: "a@example.com".into(),
             name: "A".into(),
             disabled: false,
+            role: Role::Lead,
         };
         let p = Principal::User(user);
         assert!(p.may_use(Some("a@example.com")));
@@ -993,6 +1046,38 @@ mod tests {
         assert!(!p.may_use(None));
         assert!(Principal::Admin.may_use(Some("b@example.com")));
         assert_eq!(p.actor().as_deref(), Some("a@example.com"));
+        assert_eq!(p.role(), Role::Lead);
+        assert!(p.has_permission(Permission::RunsCancel));
+        assert!(!p.has_permission(Permission::UsageRead));
+        assert_eq!(p.profile().role, Role::Lead);
+    }
+
+    #[tokio::test]
+    async fn roles_persist_and_update() {
+        let store = AuthStore::memory().await.unwrap();
+        let head = store
+            .add_user_with_role("head@example.com", "Head", PW, Role::Head)
+            .await
+            .unwrap();
+        assert_eq!(head.role, Role::Head);
+        assert!(
+            store
+                .set_role("head@example.com", Role::Admin)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .set_role("missing@example.com", Role::Lead)
+                .await
+                .unwrap()
+        );
+        let loaded = store
+            .check_password("head@example.com", PW)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.role, Role::Admin);
     }
 
     /// Accounts and tokens survive reopening on local disk (standing in for RustFS).

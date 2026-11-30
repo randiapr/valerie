@@ -3,12 +3,16 @@
 
 use std::collections::HashSet;
 
-use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::{Extension, Json};
 use serde::Deserialize;
-use valerie_types::{CreateRunRequest, CreateRunResponse, RunDetail, RunId, RunStatus, RunSummary};
+use valerie_types::{
+    CreateRunRequest, CreateRunResponse, Permission, RunDetail, RunId, RunStatus, RunSummary,
+};
 
+use super::auth::require_permission;
+use crate::auth::Principal;
 use crate::error::AppError;
 use crate::runner::CancelOutcome;
 use crate::state::AppState;
@@ -27,10 +31,13 @@ pub(crate) fn actor(headers: &HeaderMap) -> Option<String> {
 
 pub async fn create(
     State(state): State<AppState>,
+    Extension(caller): Extension<Principal>,
     headers: HeaderMap,
     Json(req): Json<CreateRunRequest>,
 ) -> Result<(StatusCode, Json<CreateRunResponse>), AppError> {
-    let run_id = state.runs.create(req, actor(&headers)).await?;
+    require_permission(&caller, Permission::RunsCreate)?;
+    let run_actor = caller.actor().or_else(|| actor(&headers));
+    let run_id = state.runs.create(req, run_actor).await?;
     Ok((StatusCode::CREATED, Json(CreateRunResponse { run_id })))
 }
 
@@ -42,8 +49,10 @@ pub struct ListParams {
 
 pub async fn list(
     State(state): State<AppState>,
+    Extension(caller): Extension<Principal>,
     Query(p): Query<ListParams>,
 ) -> Result<Json<Vec<RunSummary>>, AppError> {
+    require_permission(&caller, Permission::RunsRead)?;
     let status = p
         .status
         .map(|s| s.parse::<RunStatus>())
@@ -68,8 +77,10 @@ pub async fn list(
 
 pub async fn get(
     State(state): State<AppState>,
+    Extension(caller): Extension<Principal>,
     Path(id): Path<RunId>,
 ) -> Result<Json<RunDetail>, AppError> {
+    require_permission(&caller, Permission::RunsRead)?;
     if let (Some(run), Some(events)) = (state.runs.summary(id), state.runs.events(id, None)) {
         return Ok(Json(RunDetail { run, events }));
     }
@@ -80,8 +91,25 @@ pub async fn get(
 
 pub async fn cancel(
     State(state): State<AppState>,
+    Extension(caller): Extension<Principal>,
     Path(id): Path<RunId>,
 ) -> Result<StatusCode, AppError> {
+    if !caller.has_permission(Permission::RunsCancel) {
+        let run = match state.runs.summary(id) {
+            Some(r) => Some(r),
+            None => state.store.get_run(id).await?,
+        };
+        match run {
+            Some(r) if caller.may_use(r.actor.as_deref()) => {}
+            Some(_) => {
+                return Err(AppError::ForbiddenReason(format!(
+                    "missing permission: {}",
+                    Permission::RunsCancel
+                )));
+            }
+            None => return Err(AppError::NotFound),
+        }
+    }
     let conflict = |status| AppError::Conflict(format!("run is already {status}"));
     match state.runs.cancel(id) {
         CancelOutcome::Cancelling => Ok(StatusCode::ACCEPTED),

@@ -10,6 +10,39 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and valerie adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (pre-1.0: MINOR bumps may include breaking changes).
 
+## [0.3.0] - 2026-11-30
+
+### Added
+
+- `valerie-types`: hierarchical RBAC `Role` (`admin > head > lead > member`), `Permission`
+  (`runs:read`, `runs:create`, `runs:cancel`, `usage:read`, `users:manage`), `UserProfile` with
+  ASCII-safe `x-csrf-token` header JSON codec, `DashboardLoginRequest`/`DashboardLoginResponse`,
+  and backwards-compatible `role`/`permissions` fields on `Me`.
+- `valerie-backend`:
+  - Per-account RBAC roles in `AuthStore` (legacy accounts default to `member`), configurable via
+    `valerie-backend users add --role` and `valerie-backend users set-role`.
+  - Memory-based `tower-sessions` (`MemoryStore`) backing `POST /api/auth/login`,
+    `POST /api/auth/logout`, and `GET /api/me` with `x-csrf-token` JSON profile headers.
+  - Server-side RBAC enforcement across `/api/runs*` and `/api/usage`, plus
+    `require_dashboard_session` restricting dashboard `/api/*` endpoints (`/api/runs*`,
+    `/api/usage`, `/api/auth/logout`) to active dashboard sessions (`valerie.sid` cookie +
+    matching `x-csrf-token` header, or `?csrf=` on SSE `/events`) while keeping CLI routes
+    (`/api/sessions/*`, `/api/me`, `/api/llm/status`, `/llm/*`) Bearer-authenticated.
+- `valerie-dashboard`:
+  - Dedicated `/login` page supporting both account (email + password) and API token sign-in.
+  - Responsive daisyUI 5 drawer sidebar (`AppShell`) replacing the top navbar, with
+    RBAC-filtered navigation, user profile + role badge, route permission guards (`AccessDenied`),
+    and sign-out.
+  - Native-host unit test suite (`cargo test -p valerie-dashboard`) covering model helpers,
+    formatters, auth/RBAC, runs, live SSE run detail, and usage ViewModels.
+
+### Changed
+
+- `valerie-dashboard`: refactored to a feature-first MVVM architecture (`src/features/{auth,runs,run,usage}/`
+  plus shared `src/model/` and `src/ui/`), with stale-response request guards (`RequestGate`),
+  double-submit guards, immediate `EventSource` shutdown on unmount/reconnect, and mandatory
+  `/login` redirect (anonymous auto-login disabled).
+
 ## [0.2.0] - 2026-11-30
 
 ### Added

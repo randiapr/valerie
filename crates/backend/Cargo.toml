@@ -35,6 +35,7 @@ tokio-stream.workspace = true
 async-stream = "0.3.6"
 axum = "0.8.9"
 tower-http = { version = "0.7.1", features = ["fs", "trace", "cors"] }
+tower-sessions = { version = "0.15", features = ["memory-store"] }
 clap.workspace = true
 toml.workspace = true
 subtle = "2.6.1"

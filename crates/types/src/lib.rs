@@ -461,6 +461,212 @@ pub struct CliTokenResponse {
     pub expires_at: DateTime<Utc>,
 }
 
+/// HTTP header carrying the serialized JSON [`UserProfile`] (with role and permissions).
+/// Persisted server-side in `tower-sessions` and echoed by the dashboard on `/api/*` requests.
+pub const CSRF_TOKEN_HEADER: &str = "x-csrf-token";
+
+/// Hierarchical RBAC role: `admin > head > lead > member`.
+/// Higher roles inherit every permission of lower roles.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    #[default]
+    Member,
+    Lead,
+    Head,
+    Admin,
+}
+
+impl Role {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Member => "member",
+            Self::Lead => "lead",
+            Self::Head => "head",
+            Self::Admin => "admin",
+        }
+    }
+
+    /// Cumulative permissions granted to this role along `admin -> head -> lead -> member`.
+    pub fn permissions(self) -> Vec<Permission> {
+        let mut perms = vec![Permission::RunsRead, Permission::RunsCreate];
+        if self >= Self::Lead {
+            perms.push(Permission::RunsCancel);
+        }
+        if self >= Self::Head {
+            perms.push(Permission::UsageRead);
+        }
+        if self >= Self::Admin {
+            perms.push(Permission::UsersManage);
+        }
+        perms
+    }
+
+    pub const fn has_permission(self, perm: Permission) -> bool {
+        match perm {
+            Permission::RunsRead | Permission::RunsCreate => true,
+            Permission::RunsCancel => matches!(self, Self::Lead | Self::Head | Self::Admin),
+            Permission::UsageRead => matches!(self, Self::Head | Self::Admin),
+            Permission::UsersManage => matches!(self, Self::Admin),
+        }
+    }
+}
+
+impl fmt::Display for Role {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Role {
+    type Err = UnknownVariant;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "member" => Ok(Self::Member),
+            "lead" => Ok(Self::Lead),
+            "head" => Ok(Self::Head),
+            "admin" => Ok(Self::Admin),
+            _ => Err(UnknownVariant(s.to_owned())),
+        }
+    }
+}
+
+/// Fine-grained capability evaluated for API and dashboard RBAC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Permission {
+    #[serde(rename = "runs:read")]
+    RunsRead,
+    #[serde(rename = "runs:create")]
+    RunsCreate,
+    #[serde(rename = "runs:cancel")]
+    RunsCancel,
+    #[serde(rename = "usage:read")]
+    UsageRead,
+    #[serde(rename = "users:manage")]
+    UsersManage,
+}
+
+impl Permission {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RunsRead => "runs:read",
+            Self::RunsCreate => "runs:create",
+            Self::RunsCancel => "runs:cancel",
+            Self::UsageRead => "usage:read",
+            Self::UsersManage => "users:manage",
+        }
+    }
+}
+
+impl fmt::Display for Permission {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Permission {
+    type Err = UnknownVariant;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "runs:read" => Ok(Self::RunsRead),
+            "runs:create" => Ok(Self::RunsCreate),
+            "runs:cancel" => Ok(Self::RunsCancel),
+            "usage:read" => Ok(Self::UsageRead),
+            "users:manage" => Ok(Self::UsersManage),
+            other => Err(UnknownVariant(other.to_owned())),
+        }
+    }
+}
+
+/// Authenticated user profile and RBAC permissions carried as JSON in [`CSRF_TOKEN_HEADER`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub role: Role,
+    pub permissions: Vec<Permission>,
+}
+
+impl UserProfile {
+    pub fn for_role(email: Option<String>, name: Option<String>, role: Role) -> Self {
+        Self {
+            email,
+            name,
+            role,
+            permissions: role.permissions(),
+        }
+    }
+
+    pub fn has_permission(&self, perm: Permission) -> bool {
+        self.permissions.contains(&perm)
+    }
+
+    pub fn has_role_at_least(&self, min: Role) -> bool {
+        self.role >= min
+    }
+
+    pub fn display_name(&self) -> &str {
+        self.name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or(self.email.as_deref().filter(|s| !s.trim().is_empty()))
+            .unwrap_or(match self.role {
+                Role::Admin => "Administrator",
+                Role::Head => "Head",
+                Role::Lead => "Lead",
+                Role::Member => "Member",
+            })
+    }
+
+    /// Serializes as compact ASCII-safe JSON (escaping non-ASCII chars as `\uXXXX`) so the
+    /// value is always a valid HTTP header value while remaining standard JSON.
+    pub fn to_header_json(&self) -> String {
+        let json = serde_json::to_string(self).unwrap_or_else(|_| "{}".to_owned());
+        escape_non_ascii_json(&json)
+    }
+
+    pub fn from_header_json(raw: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(raw)
+    }
+}
+
+fn escape_non_ascii_json(json: &str) -> String {
+    if json.is_ascii() {
+        return json.to_owned();
+    }
+    let mut out = String::with_capacity(json.len() + 16);
+    for ch in json.chars() {
+        if ch.is_ascii() {
+            out.push(ch);
+        } else {
+            let mut buf = [0u16; 2];
+            for unit in ch.encode_utf16(&mut buf) {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{unit:04x}");
+            }
+        }
+    }
+    out
+}
+
+/// `POST /api/auth/login`: dashboard email + password sign-in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DashboardLoginRequest {
+    pub email: String,
+    pub password: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DashboardLoginResponse {
+    pub token: String,
+    pub profile: UserProfile,
+    pub expires_at: DateTime<Utc>,
+}
+
 /// `GET /api/me`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Me {
@@ -470,6 +676,26 @@ pub struct Me {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub admin: bool,
+    #[serde(default)]
+    pub role: Role,
+    #[serde(default)]
+    pub permissions: Vec<Permission>,
+}
+
+impl Me {
+    pub fn to_profile(&self) -> UserProfile {
+        let permissions = if self.permissions.is_empty() {
+            self.role.permissions()
+        } else {
+            self.permissions.clone()
+        };
+        UserProfile {
+            email: self.email.clone(),
+            name: self.name.clone(),
+            role: self.role,
+            permissions,
+        }
+    }
 }
 
 /// `GET /api/llm/status`: whether the gateway can serve model calls.
@@ -659,5 +885,96 @@ mod tests {
         assert_eq!(format_usd(1_500_000), "$1.50");
         assert_eq!(format_usd(1_234), "$0.0012");
         assert_eq!(format_usd(0), "$0.00");
+    }
+
+    #[test]
+    fn role_hierarchy_and_permissions() {
+        assert!(Role::Admin > Role::Head);
+        assert!(Role::Head > Role::Lead);
+        assert!(Role::Lead > Role::Member);
+
+        for r in [Role::Member, Role::Lead, Role::Head, Role::Admin] {
+            assert_eq!(r.as_str().parse::<Role>().unwrap(), r);
+            assert_eq!(r.as_str().to_uppercase().parse::<Role>().unwrap(), r);
+        }
+        assert!("owner".parse::<Role>().is_err());
+
+        assert_eq!(
+            Role::Member.permissions(),
+            vec![Permission::RunsRead, Permission::RunsCreate]
+        );
+        assert_eq!(
+            Role::Lead.permissions(),
+            vec![
+                Permission::RunsRead,
+                Permission::RunsCreate,
+                Permission::RunsCancel
+            ]
+        );
+        assert_eq!(
+            Role::Head.permissions(),
+            vec![
+                Permission::RunsRead,
+                Permission::RunsCreate,
+                Permission::RunsCancel,
+                Permission::UsageRead
+            ]
+        );
+        assert_eq!(
+            Role::Admin.permissions(),
+            vec![
+                Permission::RunsRead,
+                Permission::RunsCreate,
+                Permission::RunsCancel,
+                Permission::UsageRead,
+                Permission::UsersManage
+            ]
+        );
+
+        for role in [Role::Member, Role::Lead, Role::Head, Role::Admin] {
+            let list = role.permissions();
+            for perm in [
+                Permission::RunsRead,
+                Permission::RunsCreate,
+                Permission::RunsCancel,
+                Permission::UsageRead,
+                Permission::UsersManage,
+            ] {
+                assert_eq!(role.has_permission(perm), list.contains(&perm));
+                assert_eq!(perm.as_str().parse::<Permission>().unwrap(), perm);
+            }
+        }
+    }
+
+    #[test]
+    fn user_profile_header_json_round_trips_and_escapes_unicode() {
+        let profile = UserProfile::for_role(
+            Some("jose@example.com".into()),
+            Some("José 🚀".into()),
+            Role::Head,
+        );
+        let raw = profile.to_header_json();
+        assert!(raw.is_ascii(), "header json must be valid ASCII: {raw}");
+        assert!(raw.contains("\"role\":\"head\""));
+        assert!(raw.contains("\"usage:read\""));
+
+        let decoded = UserProfile::from_header_json(&raw).unwrap();
+        assert_eq!(decoded, profile);
+        assert!(decoded.has_permission(Permission::UsageRead));
+        assert!(!decoded.has_permission(Permission::UsersManage));
+        assert!(decoded.has_role_at_least(Role::Lead));
+        assert!(!decoded.has_role_at_least(Role::Admin));
+        assert_eq!(decoded.display_name(), "José 🚀");
+    }
+
+    #[test]
+    fn me_deserializes_legacy_payload_without_role_or_permissions() {
+        let legacy = r#"{"email":"alice@example.com","name":"Alice","admin":false}"#;
+        let me: Me = serde_json::from_str(legacy).unwrap();
+        assert_eq!(me.role, Role::Member);
+        assert!(me.permissions.is_empty());
+        let profile = me.to_profile();
+        assert_eq!(profile.role, Role::Member);
+        assert_eq!(profile.permissions, Role::Member.permissions());
     }
 }

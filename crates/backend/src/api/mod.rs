@@ -21,7 +21,9 @@
 //! | POST   | /api/sessions/{id}/memory/remember | store a fact the agent chose to keep (`RememberRequest`) |
 //! | POST   | /api/sessions/{id}/retrieve | `RetrieveRequest` → the full text of a shortened tool result |
 //! | GET    | /api/llm/status           | `LlmStatus` (provider key, upstream reachable) |
-//! | GET    | /api/me                   | `Me`: who the token belongs to         |
+//! | POST   | /api/auth/login           | dashboard email+password login → `DashboardLoginResponse` + `x-csrf-token` |
+//! | POST   | /api/auth/logout          | flush `tower-sessions` CSRF state and revoke `vlr_` token |
+//! | GET    | /api/me                   | `Me` + `x-csrf-token`: who the token belongs to and their RBAC profile |
 //! | POST   | /llm/sessions/{id}/anthropic/v1/messages | model gateway; Anthropic protocol, `x-api-key` auth |
 //! | POST   | /llm/sessions/{id}/google/v1beta/models/{model}:{method} | model gateway; Gemini protocol, `x-goog-api-key` auth |
 //! | GET/POST | /auth/cli/authorize     | browser sign-in page (no auth) → redirect to the CLI's loopback |
@@ -43,10 +45,12 @@ use std::path::Path;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
-use axum::middleware::from_fn_with_state;
+use axum::middleware::{from_fn, from_fn_with_state};
 use axum::routing::{get, post};
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
+use tower_sessions::cookie::{SameSite, time::Duration as CookieDuration};
+use tower_sessions::{Expiry, MemoryStore, SessionManagerLayer};
 
 use crate::state::AppState;
 
@@ -54,12 +58,21 @@ use crate::state::AppState;
 const GATEWAY_BODY_LIMIT: usize = 64 * 1024 * 1024;
 
 pub fn router(state: AppState, dashboard_dir: Option<&Path>) -> Router {
-    let api = Router::new()
+    // Dashboard-only `/api/*` routes: require both a valid Bearer token (`require_token`) AND an
+    // active `tower-sessions` dashboard session cookie + matching `x-csrf-token` header (or
+    // `?csrf=` on SSE `/events`). Direct non-dashboard access returns 403 Forbidden.
+    let api_dashboard = Router::new()
         .route("/runs", post(runs::create).get(runs::list))
         .route("/runs/{id}", get(runs::get))
         .route("/runs/{id}/cancel", post(runs::cancel))
         .route("/runs/{id}/events", get(events::stream))
         .route("/usage", get(usage::get))
+        .route("/auth/logout", post(login::dashboard_logout))
+        .layer(from_fn(auth::require_dashboard_session))
+        .layer(from_fn_with_state(state.clone(), auth::require_token));
+
+    // CLI + dashboard session-bootstrap `/api/*` routes: Bearer-token authenticated.
+    let api_cli = Router::new()
         .route("/sessions", post(sessions::create))
         .route("/sessions/{id}/finish", post(sessions::finish))
         .route("/sessions/{id}/heartbeat", post(sessions::heartbeat))
@@ -75,6 +88,9 @@ pub fn router(state: AppState, dashboard_dir: Option<&Path>) -> Router {
         .route("/llm/status", get(llm::status))
         .route("/me", get(login::me))
         .layer(from_fn_with_state(state.clone(), auth::require_token));
+
+    // Public dashboard login under `/api` so `trunk serve`'s `/api/` proxy forwards it.
+    let api_public = Router::new().route("/auth/login", post(login::dashboard_login));
 
     // Authenticated by the handler (`x-api-key`, as Anthropic clients send it). Long
     // conversations and big tool results are far over axum's 2 MB default body limit.
@@ -97,9 +113,18 @@ pub fn router(state: AppState, dashboard_dir: Option<&Path>) -> Router {
         )
         .route("/auth/cli/token", post(login::token).delete(login::revoke));
 
+    // Memory-based tower-sessions store holding each browser session's `x-csrf-token` JSON
+    // profile and permissions.
+    let session_layer = SessionManagerLayer::new(MemoryStore::default())
+        .with_name("valerie.sid")
+        .with_http_only(true)
+        .with_same_site(SameSite::Lax)
+        .with_secure(false)
+        .with_expiry(Expiry::OnInactivity(CookieDuration::hours(24)));
+
     let mut app = Router::new()
         .route("/healthz", get(|| async { "ok" }))
-        .nest("/api", api)
+        .nest("/api", api_dashboard.merge(api_cli).merge(api_public))
         .merge(gateway)
         .merge(login);
     if let Some(dir) = dashboard_dir.filter(|d| d.join("index.html").is_file()) {
@@ -108,5 +133,7 @@ pub fn router(state: AppState, dashboard_dir: Option<&Path>) -> Router {
             ServeDir::new(dir).fallback(ServeFile::new(dir.join("index.html"))),
         );
     }
-    app.layer(TraceLayer::new_for_http()).with_state(state)
+    app.layer(session_layer)
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
 }

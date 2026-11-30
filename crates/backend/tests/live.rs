@@ -23,8 +23,8 @@ use valerie_backend::state::AppState;
 use valerie_backend::storage::{self, CatalogConfig, RunStore, StorageConfig};
 use valerie_core::{AgentError, AgentSettings, EventSink, RunOutcome};
 use valerie_types::{
-    AgentEvent, CreateSessionResponse, RunDetail, RunEvent, RunId, RunSource, RunStatus,
-    RunSummary, SessionEventsResponse, Usage,
+    AgentEvent, CSRF_TOKEN_HEADER, CreateSessionResponse, RunDetail, RunEvent, RunId, RunSource,
+    RunStatus, RunSummary, SessionEventsResponse, Usage,
 };
 
 struct NoExecutor;
@@ -159,14 +159,57 @@ impl App {
         .await
     }
 
+    async fn dashboard_session(&self, token: &str) -> (String, String) {
+        let me = Request::get("/api/me")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = self.router.clone().oneshot(me).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let cookie = resp
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .find_map(|v| v.to_str().ok()?.split(';').next().map(str::to_owned))
+            .expect("missing Set-Cookie");
+        let csrf = resp
+            .headers()
+            .get(CSRF_TOKEN_HEADER)
+            .expect("missing x-csrf-token")
+            .to_str()
+            .unwrap()
+            .to_owned();
+        (cookie, csrf)
+    }
+
+    async fn dashboard_call(
+        &self,
+        method: &str,
+        uri: &str,
+        token: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, String) {
+        let (cookie, csrf) = self.dashboard_session(token).await;
+        let r = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::COOKIE, cookie)
+            .header(CSRF_TOKEN_HEADER, csrf)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        self.call(r).await
+    }
+
     async fn detail(&self, id: RunId) -> RunDetail {
         let (status, body) = self
-            .call(req(
+            .dashboard_call(
                 "GET",
                 &format!("/api/runs/{id}"),
                 &self.alice,
                 serde_json::json!({}),
-            ))
+            )
             .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         serde_json::from_str(&body).unwrap()
@@ -176,8 +219,28 @@ impl App {
     fn follow(&self, id: RunId) -> tokio::task::JoinHandle<Vec<RunEvent>> {
         let (router, token) = (self.router.clone(), self.bob.clone());
         tokio::spawn(async move {
+            let me = Request::get("/api/me")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap();
+            let resp = router.clone().oneshot(me).await.unwrap();
+            let cookie = resp
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .find_map(|v| v.to_str().ok()?.split(';').next().map(str::to_owned))
+                .expect("missing Set-Cookie");
+            let csrf = resp
+                .headers()
+                .get(CSRF_TOKEN_HEADER)
+                .expect("missing x-csrf-token")
+                .to_str()
+                .unwrap()
+                .to_owned();
             let r = Request::get(format!("/api/runs/{id}/events"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::COOKIE, cookie)
+                .header(CSRF_TOKEN_HEADER, csrf)
                 .body(Body::empty())
                 .unwrap();
             let mut body = router.oneshot(r).await.unwrap().into_body();
@@ -218,7 +281,7 @@ async fn cli_session_events_stream_live_and_are_stored() {
 
     // Listed as active, by its user.
     let (_, body) = a
-        .call(req("GET", "/api/runs", &a.alice, serde_json::json!({})))
+        .dashboard_call("GET", "/api/runs", &a.alice, serde_json::json!({}))
         .await;
     let listed: Vec<RunSummary> = serde_json::from_str(&body).unwrap();
     let me = listed.iter().find(|r| r.run_id == id).unwrap();
@@ -303,12 +366,12 @@ async fn cli_session_events_stream_live_and_are_stored() {
         StatusCode::FORBIDDEN
     );
     assert_eq!(
-        a.call(req(
+        a.dashboard_call(
             "POST",
             &format!("/api/runs/{id}/cancel"),
             &a.alice,
             serde_json::json!({})
-        ))
+        )
         .await
         .0,
         StatusCode::CONFLICT
