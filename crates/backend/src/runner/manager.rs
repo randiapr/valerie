@@ -106,7 +106,7 @@ struct ActiveRun {
     created_at: DateTime<Utc>,
     hub: Arc<Hub>,
     cancel: CancellationToken,
-    totals: Mutex<(u64, u64, i64)>,
+    totals: Arc<Mutex<(u64, u64, i64)>>,
     /// CLI sessions: where uploaded events go, until the session closes.
     session: Mutex<Option<SessionPipe>>,
 }
@@ -125,7 +125,7 @@ impl ActiveRun {
             record: Mutex::new(record),
             hub,
             cancel: CancellationToken::new(),
-            totals: Mutex::new((0, 0, 0)),
+            totals: Arc::new(Mutex::new((0, 0, 0))),
             session: Mutex::new(None),
         }
     }
@@ -282,9 +282,10 @@ impl RunManager {
     ) {
         let run_id = run.record.lock().unwrap_or_else(|e| e.into_inner()).run_id;
         let (tx, rx) = mpsc::unbounded_channel();
-        let persister = tokio::spawn(persist(self.store.clone(), run.clone(), rx, true));
+        let persister = tokio::spawn(persist(self.store.clone(), rx, true));
         let sink = RunSink {
             hub: run.hub.clone(),
+            totals: run.totals.clone(),
             persist: tx,
         };
         sink.emit(AgentEvent::Status {
@@ -375,9 +376,10 @@ impl RunManager {
             }
         }
         let (tx, rx) = mpsc::unbounded_channel();
-        let persister = tokio::spawn(persist(self.store.clone(), run.clone(), rx, false));
+        let persister = tokio::spawn(persist(self.store.clone(), rx, false));
         let sink = RunSink {
             hub: run.hub.clone(),
+            totals: run.totals.clone(),
             persist: tx,
         };
         if fresh {
@@ -540,7 +542,6 @@ impl ActiveRun {
 /// rtk savings are kept as events only.
 async fn persist(
     store: Arc<dyn RunStore>,
-    run: Arc<ActiveRun>,
     mut rx: mpsc::UnboundedReceiver<RunEvent>,
     owns_usage: bool,
 ) {
@@ -549,11 +550,7 @@ async fn persist(
         let mut usage = Vec::new();
         for ev in &batch {
             match &ev.event {
-                AgentEvent::Usage(u) => {
-                    run.add_usage(u);
-                    if !owns_usage {
-                        continue;
-                    }
+                AgentEvent::Usage(u) if owns_usage => {
                     usage.push(UsageRecord {
                         run_id: ev.run_id,
                         ts: ev.ts,
