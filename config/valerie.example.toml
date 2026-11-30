@@ -14,7 +14,8 @@ max_turns = 30
 [storage]
 # "memory" keeps everything in-process (lost on restart).
 # "s3" keeps everything on S3 (RustFS): the Iceberg catalog's table pointers under
-# <warehouse>/catalog/, table data under <warehouse>/tables/, objects under <warehouse>/objects/.
+# <warehouse>/catalog/, table data under <warehouse>/tables/, objects under <warehouse>/objects/,
+# and built-in accounts under <warehouse>/auth/.
 catalog = "s3"
 warehouse = "s3://valerie-warehouse"
 flush_rows = 5000
@@ -43,9 +44,9 @@ enabled = true
 min_tokens = 1500
 
 [auth]
-# Built-in accounts and CLI tokens (SQLite). Default: <data_dir>/auth.db. Manage accounts with
+# Built-in accounts, CLI tokens and login codes live on RustFS under <warehouse>/auth/ (or in
+# memory when [storage] catalog = "memory"). Manage accounts with
 # `valerie-backend users add|list|disable|enable|reset-password` and `tokens list|revoke`.
-# db = "data/auth.db"
 
 [memory]
 # Long-term project memory for CLI sessions (memvid). One memory per git project, shared by

@@ -11,6 +11,7 @@
 //! `usage`, `doctor`.
 
 mod client;
+mod complete;
 mod config;
 mod login;
 mod memory;

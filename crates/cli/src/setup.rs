@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use valerie_core::Vendor;
 
 use crate::client::Client;
+use crate::complete::Mode;
 use crate::config;
 use crate::login::{self, Credentials, TokenSource};
 use crate::render::{Printer, say};
@@ -131,6 +132,11 @@ fn parse(line: &str) -> Command {
         name if name.contains('/') => Command::Prompt,
         name => Command::Unknown(format!("/{name}")),
     }
+}
+
+#[cfg(test)]
+pub(crate) fn is_known_command(line: &str) -> bool {
+    !matches!(parse(line), Command::Unknown(_) | Command::Prompt)
 }
 
 /// A backend URL as typed at the prompt. `host:port` means `http://host:port`; no trailing slash.
@@ -264,7 +270,7 @@ impl Setup {
         self.report(failure, printer);
         printer.note("Enter tries again · /help lists the setup commands · /exit leaves");
         loop {
-            let line = match lines.read("setup> ", shutdown).await? {
+            let line = match lines.read("setup> ", Mode::Setup, shutdown).await? {
                 Read::Line(line) => line,
                 Read::Interrupted => continue,
                 Read::Eof | Read::Shutdown => return Ok(false),

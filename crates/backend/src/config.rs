@@ -58,12 +58,14 @@ impl Default for MemoryConfig {
     }
 }
 
-/// Built-in accounts.
+/// Built-in accounts (stored on RustFS under `<warehouse>/auth/`, or in memory with
+/// `catalog = "memory"`). Kept so older configs with `[auth] db = ...` still load.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AuthConfig {
-    /// The accounts database; default `<data_dir>/auth.db`.
-    pub db: Option<PathBuf>,
+    /// Deprecated and ignored: the old SQLite accounts database (`auth.db`). See
+    /// [`Config::warnings`].
+    pub db: Option<IgnoredAny>,
 }
 
 impl Config {
@@ -72,13 +74,6 @@ impl Config {
             .dir
             .clone()
             .unwrap_or_else(|| self.data_dir.join("memory"))
-    }
-
-    pub fn auth_db(&self) -> PathBuf {
-        self.auth
-            .db
-            .clone()
-            .unwrap_or_else(|| self.data_dir.join("auth.db"))
     }
 }
 
@@ -174,6 +169,14 @@ impl Config {
                 self.llm.upstream
             ));
         }
+        if self.auth.db.is_some() {
+            out.push(
+                "[auth] db is ignored: accounts no longer use SQLite, they live under \
+                 <warehouse>/auth/ on S3 (RustFS) or in memory with `catalog = \"memory\"`. \
+                 Remove `db`; the old auth.db file is not used"
+                    .to_owned(),
+            );
+        }
         out
     }
 
@@ -231,6 +234,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.warnings().len(), 2, "{:?}", cfg.warnings());
+    }
+
+    #[test]
+    fn sqlite_auth_db_config_still_loads_with_warning() {
+        let cfg: Config = toml::from_str("[auth]\ndb = \"data/auth.db\"\n").unwrap();
+        assert_eq!(cfg.warnings().len(), 1, "{:?}", cfg.warnings());
     }
 
     #[test]

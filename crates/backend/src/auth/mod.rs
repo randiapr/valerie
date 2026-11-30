@@ -1,36 +1,57 @@
 // Copyright 2026 Randi Apriansyah
 // SPDX-License-Identifier: Apache-2.0
 
-//! Built-in accounts: users, CLI tokens and one-time login codes in a small SQLite database
-//! (`<data_dir>/auth.db`). Iceberg is append-only, and accounts need updates and revocation.
+//! Built-in accounts: users, CLI tokens and one-time login codes stored as objects in RustFS
+//! (`<warehouse>/auth/`), or in memory when `[storage] catalog = "memory"`.
+//!
+//! ```text
+//! users/<sha256(email)>.json                     account record (argon2id hash, disabled, generation)
+//! tokens/<sha256(token)>.json                    CLI token (expiry, last_used_at, revoked, generation)
+//! user_tokens/<sha256(email)>/<sha256(token)>    per-user token index marker
+//! codes/<sha256(code)>.json                      single-use PKCE login code
+//! ```
 //!
 //! - Passwords are argon2id hashes. Unknown emails still pay for one hash verification, so
 //!   timing doesn't reveal which accounts exist.
 //! - Tokens and codes are random 256-bit values; only their SHA-256 is stored.
 //! - A login code is single-use, lives 60 s, and is bound to the PKCE challenge and the
 //!   loopback port of the CLI that started the login (RFC 7636, RFC 8252).
+//! - Uniqueness (`add_user`) relies on `If-None-Match: *`. Updates and single-use code redemption
+//!   use `If-Match` on the object's ETag on S3/RustFS, and an in-process lock on stores without
+//!   `If-Match` (memory, local disk).
 
 pub mod limiter;
 pub mod secret;
 
 use std::path::Path;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use argon2::{Argon2, PasswordHasher, PasswordVerifier};
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OptionalExtension, params};
-use serde::Serialize;
+use futures::future::try_join_all;
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
+use valerie_storage::{CatalogConfig, ObjectError, ObjectStore};
 
 pub use limiter::LoginLimiter;
 
+/// Folder under the warehouse root that holds accounts, tokens and login codes.
+pub const AUTH_DIR: &str = "auth";
+
+const USERS_PREFIX: &str = "users/";
 const CODE_TTL: Duration = Duration::from_secs(60);
 pub const DEFAULT_TOKEN_TTL: Duration = Duration::from_secs(90 * 24 * 3600);
+/// Maximum retries for a compare-and-swap update against S3/RustFS before giving up.
+const CAS_ATTEMPTS: usize = 8;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
     #[error(transparent)]
-    Db(#[from] rusqlite::Error),
+    Storage(#[from] ObjectError),
+    #[error("corrupt auth object: {0}")]
+    Codec(#[from] serde_json::Error),
+    #[error("concurrent update to {0}; retry exhausted")]
+    Conflict(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error("password hashing failed: {0}")]
@@ -43,7 +64,6 @@ pub type Result<T, E = AuthError> = std::result::Result<T, E>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct User {
-    pub id: i64,
     pub email: String,
     pub name: String,
     pub disabled: bool,
@@ -87,6 +107,65 @@ impl Principal {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct UserDoc {
+    email: String,
+    name: String,
+    password_hash: String,
+    disabled: bool,
+    created_at: i64,
+    /// Incremented whenever all of the user's tokens are revoked (disable, password reset,
+    /// `tokens revoke`). Any token whose `generation < token_generation` is treated as revoked
+    /// immediately, even before its own object is updated.
+    #[serde(default)]
+    token_generation: u64,
+}
+
+impl UserDoc {
+    fn to_user(&self) -> User {
+        User {
+            email: self.email.clone(),
+            name: self.name.clone(),
+            disabled: self.disabled,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TokenDoc {
+    email: String,
+    label: String,
+    created_at: i64,
+    expires_at: i64,
+    #[serde(default)]
+    last_used_at: Option<i64>,
+    #[serde(default)]
+    revoked: bool,
+    #[serde(default)]
+    generation: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CodeDoc {
+    email: String,
+    challenge: String,
+    port: u16,
+    expires_at: i64,
+    #[serde(default)]
+    used: bool,
+    /// Unique per redemption attempt so an S3 retry after a dropped response only matches our
+    /// own write, never another concurrent caller's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    redeemed_by: Option<String>,
+}
+
+enum CasAction<R> {
+    /// Persist the modified document and return `R` once the conditional write succeeds.
+    Write(R),
+    /// Leave the object untouched and return `R` immediately.
+    Keep(R),
+}
+
 fn now() -> i64 {
     Utc::now().timestamp()
 }
@@ -95,39 +174,32 @@ fn ts(secs: i64) -> DateTime<Utc> {
     DateTime::from_timestamp(secs, 0).unwrap_or_default()
 }
 
-/// Creates `path` readable by its owner only, or narrows an existing file to that. SQLite gives
-/// its `-wal`/`-shm` files the database's mode.
-fn private_file(path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        match std::fs::metadata(path) {
-            Ok(meta) if meta.permissions().mode() & 0o077 != 0 => {
-                tracing::warn!(path = %path.display(), "accounts database was readable by others; setting mode 0600");
-                let mut sidecars = path.as_os_str().to_owned();
-                for suffix in ["", "-wal", "-shm"] {
-                    sidecars.push(suffix);
-                    let file = Path::new(&sidecars);
-                    if suffix.is_empty() || file.exists() {
-                        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600))?;
-                    }
-                    sidecars = path.as_os_str().to_owned();
-                }
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(path)?;
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
+fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(value)?)
+}
+
+fn decode<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T> {
+    Ok(serde_json::from_slice(bytes)?)
+}
+
+fn user_key(email: &str) -> String {
+    format!("{USERS_PREFIX}{}.json", secret::sha256_hex(email))
+}
+
+fn token_key(hash: &str) -> String {
+    format!("tokens/{hash}.json")
+}
+
+fn user_tokens_prefix(email: &str) -> String {
+    format!("user_tokens/{}/", secret::sha256_hex(email))
+}
+
+fn user_token_key(email: &str, token_hash: &str) -> String {
+    format!("{}{token_hash}", user_tokens_prefix(email))
+}
+
+fn code_key(hash: &str) -> String {
+    format!("codes/{hash}.json")
 }
 
 /// An argon2id PHC string with a random salt (generated by argon2 from the OS RNG).
@@ -136,6 +208,12 @@ pub fn hash_password(password: &str) -> Result<String> {
         .hash_password(password.as_bytes())
         .map(|h| h.to_string())
         .map_err(|e| AuthError::Hash(e.to_string()))
+}
+
+async fn hash_password_async(password: String) -> Result<String> {
+    tokio::task::spawn_blocking(move || hash_password(&password))
+        .await
+        .map_err(|e| AuthError::Io(std::io::Error::other(e)))?
 }
 
 /// Checks `password` against a stored PHC string, which carries its own parameters. A malformed
@@ -171,110 +249,197 @@ pub fn check_password_strength(password: &str) -> Result<()> {
     Ok(())
 }
 
-fn revoke_user_tokens_on(conn: &Connection, email: &str) -> Result<u64> {
-    let n = conn.execute(
-        "UPDATE tokens SET revoked = 1 WHERE revoked = 0
-         AND user_id = (SELECT id FROM users WHERE email = ?1)",
-        params![email],
-    )?;
-    Ok(n as u64)
-}
-
 pub struct AuthStore {
-    conn: Arc<Mutex<Connection>>,
+    store: ObjectStore,
     /// Verified for unknown emails, so a miss costs as much as a wrong password.
     dummy_hash: String,
+    /// Serializes read-modify-writes where `If-Match` is not enforced (memory, local disk).
+    lock: Mutex<()>,
 }
 
 impl AuthStore {
-    /// Opens (creating if needed) the database at `path`.
-    pub async fn open(path: &Path) -> Result<Self> {
-        let path = path.to_owned();
-        tokio::task::spawn_blocking(move || {
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            private_file(&path)?;
-            let conn = Connection::open(&path)?;
-            conn.busy_timeout(Duration::from_secs(5))?;
-            conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
-            Self::init(conn)
-        })
-        .await
-        .map_err(|e| AuthError::Io(std::io::Error::other(e)))?
-    }
-
-    /// An in-memory database, for tests.
-    pub async fn memory() -> Result<Self> {
-        tokio::task::spawn_blocking(|| {
-            let conn = Connection::open_in_memory()?;
-            conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-            Self::init(conn)
-        })
-        .await
-        .map_err(|e| AuthError::Io(std::io::Error::other(e)))?
-    }
-
-    fn init(conn: Connection) -> Result<Self> {
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY,
-                email TEXT NOT NULL UNIQUE,
-                name TEXT NOT NULL,
-                password_hash TEXT NOT NULL,
-                disabled INTEGER NOT NULL DEFAULT 0,
-                created_at INTEGER NOT NULL);
-             CREATE TABLE IF NOT EXISTS tokens (
-                hash TEXT PRIMARY KEY,
-                user_id INTEGER NOT NULL REFERENCES users(id),
-                label TEXT NOT NULL,
-                created_at INTEGER NOT NULL,
-                expires_at INTEGER NOT NULL,
-                last_used_at INTEGER,
-                revoked INTEGER NOT NULL DEFAULT 0);
-             CREATE TABLE IF NOT EXISTS auth_codes (
-                hash TEXT PRIMARY KEY,
-                user_id INTEGER NOT NULL REFERENCES users(id),
-                challenge TEXT NOT NULL,
-                port INTEGER NOT NULL,
-                expires_at INTEGER NOT NULL,
-                used INTEGER NOT NULL DEFAULT 0);",
-        )?;
+    /// Builds an account store backed by `store`.
+    pub async fn new(store: ObjectStore) -> Result<Self> {
+        let dummy_hash = hash_password_async("dummy password for timing".to_owned()).await?;
         Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
-            dummy_hash: hash_password("dummy password for timing")?,
+            store,
+            dummy_hash,
+            lock: Mutex::new(()),
         })
     }
 
-    async fn with_conn<T: Send + 'static>(
-        &self,
-        f: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        let conn = self.conn.clone();
-        tokio::task::spawn_blocking(move || {
-            let guard = conn.lock().unwrap_or_else(|e| e.into_inner());
-            f(&guard)
-        })
-        .await
-        .map_err(|e| AuthError::Io(std::io::Error::other(e)))?
+    /// Opens the account store matching `cfg`: `<warehouse>/auth/` on S3 (RustFS), or an
+    /// in-process memory store for [`CatalogConfig::Memory`].
+    pub async fn open(cfg: &CatalogConfig) -> Result<Self> {
+        let store = ObjectStore::open_dir(cfg, AUTH_DIR)?;
+        Self::new(store).await
     }
 
-    fn user(row: &rusqlite::Row<'_>) -> rusqlite::Result<User> {
-        Ok(User {
-            id: row.get("id")?,
-            email: row.get("email")?,
-            name: row.get("name")?,
-            disabled: row.get::<_, i64>("disabled")? != 0,
-        })
+    /// An in-memory store, for tests and `catalog = "memory"`.
+    pub async fn memory() -> Result<Self> {
+        Self::new(ObjectStore::memory()).await
+    }
+
+    /// Objects in `dir` on local disk, for restart tests without RustFS.
+    pub async fn on_disk(dir: &Path) -> Result<Self> {
+        let store = ObjectStore::on_disk(dir)?;
+        Self::new(store).await
+    }
+
+    async fn get_user_doc(&self, email: &str) -> Result<Option<UserDoc>> {
+        let Some(bytes) = self.store.get(&user_key(email)).await? else {
+            return Ok(None);
+        };
+        Ok(Some(decode(&bytes)?))
+    }
+
+    async fn user_token_hashes(&self, email: &str) -> Result<Vec<String>> {
+        let prefix = user_tokens_prefix(email);
+        let keys = self.store.list(&prefix, false).await?;
+        Ok(keys
+            .into_iter()
+            .filter_map(|k| k.strip_prefix(&prefix).map(str::to_owned))
+            .filter(|name| !name.is_empty() && !name.contains('/'))
+            .collect())
+    }
+
+    /// Atomically reads, transforms and writes back an existing JSON object at `key`. Returns
+    /// `Ok(None)` when `key` does not exist.
+    async fn cas_update<T, F, R>(&self, key: &str, mut f: F) -> Result<Option<R>>
+    where
+        T: Serialize + for<'de> Deserialize<'de>,
+        F: FnMut(&mut T) -> CasAction<R>,
+    {
+        if self.store.supports_if_match() {
+            for attempt in 0..CAS_ATTEMPTS {
+                let Some((bytes, etag)) = self.store.get_with_etag(key).await? else {
+                    return Ok(None);
+                };
+                let mut doc: T = decode(&bytes)?;
+                let out = match f(&mut doc) {
+                    CasAction::Keep(r) => return Ok(Some(r)),
+                    CasAction::Write(r) => r,
+                };
+                let etag = etag.ok_or_else(|| {
+                    AuthError::Io(std::io::Error::other(format!("missing ETag for {key}")))
+                })?;
+                if self.store.put_if_match(key, encode(&doc)?, &etag).await? {
+                    return Ok(Some(out));
+                }
+                if attempt + 1 < CAS_ATTEMPTS {
+                    tokio::time::sleep(Duration::from_millis(10 << attempt.min(5))).await;
+                }
+            }
+            Err(AuthError::Conflict(key.to_owned()))
+        } else {
+            let _guard = self.lock.lock().await;
+            let Some(bytes) = self.store.get(key).await? else {
+                return Ok(None);
+            };
+            let mut doc: T = decode(&bytes)?;
+            let out = match f(&mut doc) {
+                CasAction::Keep(r) => return Ok(Some(r)),
+                CasAction::Write(r) => r,
+            };
+            self.store.put(key, encode(&doc)?).await?;
+            Ok(Some(out))
+        }
+    }
+
+    /// Marks every token of `email` with `generation < min_gen` as `revoked = true`. Returns the
+    /// number of tokens that were newly revoked by the transition to `min_gen`.
+    async fn mark_tokens_revoked(&self, email: &str, min_gen: u64) -> Result<u64> {
+        let hashes = self.user_token_hashes(email).await?;
+        let results = try_join_all(hashes.into_iter().map(|hash| {
+            let key = token_key(&hash);
+            async move {
+                let counted = self
+                    .cas_update::<TokenDoc, _, _>(&key, |doc| {
+                        if doc.revoked || doc.generation >= min_gen {
+                            CasAction::Keep(false)
+                        } else {
+                            let newly_revoked = doc.generation.saturating_add(1) == min_gen;
+                            doc.revoked = true;
+                            CasAction::Write(newly_revoked)
+                        }
+                    })
+                    .await?;
+                Ok::<bool, AuthError>(counted.unwrap_or(false))
+            }
+        }))
+        .await?;
+        Ok(results.into_iter().filter(|&b| b).count() as u64)
+    }
+
+    /// Atomically marks a login code as spent, returning it only to the single caller that spent
+    /// it. Concurrent attempts lose the `If-Match` race (or wait on the local lock) and get `None`.
+    async fn spend_code(&self, key: &str) -> Result<Option<CodeDoc>> {
+        let attempt_id = secret::random_verifier();
+        if self.store.supports_if_match() {
+            let Some((bytes, etag)) = self.store.get_with_etag(key).await? else {
+                return Ok(None);
+            };
+            let mut doc: CodeDoc = decode(&bytes)?;
+            if doc.used {
+                return Ok(None);
+            }
+            let etag = etag.ok_or_else(|| {
+                AuthError::Io(std::io::Error::other(format!("missing ETag for {key}")))
+            })?;
+            doc.used = true;
+            doc.redeemed_by = Some(attempt_id);
+            let swapped = self.store.put_if_match(key, encode(&doc)?, &etag).await?;
+            Ok(swapped.then_some(doc))
+        } else {
+            let _guard = self.lock.lock().await;
+            let Some(bytes) = self.store.get(key).await? else {
+                return Ok(None);
+            };
+            let mut doc: CodeDoc = decode(&bytes)?;
+            if doc.used {
+                return Ok(None);
+            }
+            doc.used = true;
+            doc.redeemed_by = Some(attempt_id);
+            self.store.put(key, encode(&doc)?).await?;
+            Ok(Some(doc))
+        }
+    }
+
+    /// Records `last_used_at` on a live token with a single conditional write. If another writer
+    /// modified the token concurrently (e.g. a revocation or another request), skips the write so
+    /// a stale touch can never un-revoke a token.
+    async fn touch_token(&self, key: &str, ts_now: i64) -> Result<()> {
+        if self.store.supports_if_match() {
+            let Some((bytes, etag)) = self.store.get_with_etag(key).await? else {
+                return Ok(());
+            };
+            let mut doc: TokenDoc = decode(&bytes)?;
+            if doc.revoked || doc.last_used_at.is_some_and(|t| t >= ts_now - 60) {
+                return Ok(());
+            }
+            if let Some(etag) = etag {
+                doc.last_used_at = Some(ts_now);
+                let _ = self.store.put_if_match(key, encode(&doc)?, &etag).await?;
+            }
+        } else {
+            let _guard = self.lock.lock().await;
+            let Some(bytes) = self.store.get(key).await? else {
+                return Ok(());
+            };
+            let mut doc: TokenDoc = decode(&bytes)?;
+            if doc.revoked || doc.last_used_at.is_some_and(|t| t >= ts_now - 60) {
+                return Ok(());
+            }
+            doc.last_used_at = Some(ts_now);
+            self.store.put(key, encode(&doc)?).await?;
+        }
+        Ok(())
     }
 
     pub async fn has_users(&self) -> Result<bool> {
-        self.with_conn(|conn| {
-            let any: i64 =
-                conn.query_row("SELECT EXISTS (SELECT 1 FROM users)", [], |r| r.get(0))?;
-            Ok(any != 0)
-        })
-        .await
+        let keys = self.store.list(USERS_PREFIX, false).await?;
+        Ok(keys.iter().any(|k| k.ends_with(".json")))
     }
 
     pub async fn add_user(&self, email: &str, name: &str, password: &str) -> Result<User> {
@@ -284,81 +449,81 @@ impl AuthStore {
         if name.is_empty() {
             return Err(AuthError::Invalid("a name is required".into()));
         }
-        let password = password.to_owned();
-        let conn = self.conn.clone();
-        tokio::task::spawn_blocking(move || {
-            let hash = hash_password(&password)?;
-            let guard = conn.lock().unwrap_or_else(|e| e.into_inner());
-            let result = guard.execute(
-                "INSERT INTO users (email, name, password_hash, created_at) VALUES (?1, ?2, ?3, ?4)",
-                params![email, name, hash, now()],
-            );
-            match result {
-                Ok(_) => Ok(User {
-                    id: guard.last_insert_rowid(),
-                    email,
-                    name,
-                    disabled: false,
-                }),
-                Err(rusqlite::Error::SqliteFailure(e, _))
-                    if e.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
-                {
-                    Err(AuthError::Invalid(format!("{email} already has an account")))
-                }
-                Err(e) => Err(e.into()),
-            }
-        })
-        .await
-        .map_err(|e| AuthError::Io(std::io::Error::other(e)))?
+        let password_hash = hash_password_async(password.to_owned()).await?;
+        let doc = UserDoc {
+            email: email.clone(),
+            name,
+            password_hash,
+            disabled: false,
+            created_at: now(),
+            token_generation: 0,
+        };
+        let key = user_key(&email);
+        if !self.store.put_if_absent(&key, encode(&doc)?).await? {
+            return Err(AuthError::Invalid(format!(
+                "{email} already has an account"
+            )));
+        }
+        Ok(doc.to_user())
     }
 
     pub async fn list_users(&self) -> Result<Vec<User>> {
-        self.with_conn(|conn| {
-            let mut stmt =
-                conn.prepare("SELECT id, email, name, disabled FROM users ORDER BY email")?;
-            let rows = stmt.query_map([], Self::user)?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(Into::into)
-        })
-        .await
+        let keys = self.store.list(USERS_PREFIX, false).await?;
+        let docs = try_join_all(keys.into_iter().filter(|k| k.ends_with(".json")).map(
+            |key| async move {
+                let Some(bytes) = self.store.get(&key).await? else {
+                    return Ok(None);
+                };
+                let doc: UserDoc = decode(&bytes)?;
+                Ok::<Option<User>, AuthError>(Some(doc.to_user()))
+            },
+        ))
+        .await?;
+        let mut users: Vec<User> = docs.into_iter().flatten().collect();
+        users.sort_by(|a, b| a.email.cmp(&b.email));
+        Ok(users)
     }
 
     /// Disabling also revokes the user's tokens. Returns false for an unknown email.
     pub async fn set_disabled(&self, email: &str, disabled: bool) -> Result<bool> {
         let email = normalize_email(email)?;
-        self.with_conn(move |conn| {
-            let n = conn.execute(
-                "UPDATE users SET disabled = ?1 WHERE email = ?2",
-                params![i64::from(disabled), email],
-            )?;
-            if disabled && n > 0 {
-                revoke_user_tokens_on(conn, &email)?;
-            }
-            Ok(n > 0)
-        })
-        .await
+        let key = user_key(&email);
+        let updated = self
+            .cas_update::<UserDoc, _, _>(&key, |doc| {
+                doc.disabled = disabled;
+                if disabled {
+                    doc.token_generation = doc.token_generation.saturating_add(1);
+                }
+                CasAction::Write(doc.token_generation)
+            })
+            .await?;
+        let Some(new_gen) = updated else {
+            return Ok(false);
+        };
+        if disabled {
+            self.mark_tokens_revoked(&email, new_gen).await?;
+        }
+        Ok(true)
     }
 
     /// Also revokes the user's tokens, so a reset logs every device out.
     pub async fn set_password(&self, email: &str, password: &str) -> Result<bool> {
         let email = normalize_email(email)?;
         check_password_strength(password)?;
-        let password = password.to_owned();
-        let conn = self.conn.clone();
-        tokio::task::spawn_blocking(move || {
-            let hash = hash_password(&password)?;
-            let guard = conn.lock().unwrap_or_else(|e| e.into_inner());
-            let n = guard.execute(
-                "UPDATE users SET password_hash = ?1 WHERE email = ?2",
-                params![hash, email],
-            )?;
-            if n > 0 {
-                revoke_user_tokens_on(&guard, &email)?;
-            }
-            Ok(n > 0)
-        })
-        .await
-        .map_err(|e| AuthError::Io(std::io::Error::other(e)))?
+        let hash = hash_password_async(password.to_owned()).await?;
+        let key = user_key(&email);
+        let updated = self
+            .cas_update::<UserDoc, _, _>(&key, |doc| {
+                doc.password_hash = hash.clone();
+                doc.token_generation = doc.token_generation.saturating_add(1);
+                CasAction::Write(doc.token_generation)
+            })
+            .await?;
+        let Some(new_gen) = updated else {
+            return Ok(false);
+        };
+        self.mark_tokens_revoked(&email, new_gen).await?;
+        Ok(true)
     }
 
     /// The user, if `password` is theirs and the account is enabled.
@@ -371,21 +536,11 @@ impl AuthStore {
                 .map_err(|e| AuthError::Io(std::io::Error::other(e)))?;
             return Ok(None);
         };
-        let row = self
-            .with_conn(move |conn| {
-                let row = conn
-                    .query_row(
-                        "SELECT id, email, name, disabled, password_hash FROM users WHERE email = ?1",
-                        params![email],
-                        |r| Ok((Self::user(r)?, r.get::<_, String>("password_hash")?)),
-                    )
-                    .optional()?;
-                Ok(row)
-            })
-            .await?;
-        tokio::task::spawn_blocking(move || match row {
-            Some((user, hash)) => {
-                Ok((verify_password(&password, &hash) && !user.disabled).then_some(user))
+        let doc = self.get_user_doc(&email).await?;
+        tokio::task::spawn_blocking(move || match doc {
+            Some(doc) => {
+                let ok = verify_password(&password, &doc.password_hash) && !doc.disabled;
+                Ok(ok.then(|| doc.to_user()))
             }
             None => {
                 verify_password(&password, &dummy);
@@ -398,65 +553,44 @@ impl AuthStore {
 
     /// A one-time login code for `user`, bound to the CLI's PKCE challenge and port.
     pub async fn create_code(&self, user: &User, challenge: &str, port: u16) -> Result<String> {
+        let email = normalize_email(&user.email)?;
+        if !self.store.exists(&user_key(&email)).await? {
+            return Err(AuthError::Invalid(format!("no account for {email}")));
+        }
         let code = secret::random_token("vlc_");
         let hash = secret::sha256_hex(&code);
-        let user_id = user.id;
-        let challenge = challenge.to_owned();
-        self.with_conn(move |conn| {
-            conn.execute(
-                "INSERT INTO auth_codes (hash, user_id, challenge, port, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    hash,
-                    user_id,
-                    challenge,
-                    i64::from(port),
-                    now() + CODE_TTL.as_secs() as i64
-                ],
-            )?;
-            Ok(code)
-        })
-        .await
+        let doc = CodeDoc {
+            email,
+            challenge: challenge.to_owned(),
+            port,
+            expires_at: now() + CODE_TTL.as_secs() as i64,
+            used: false,
+            redeemed_by: None,
+        };
+        if !self
+            .store
+            .put_if_absent(&code_key(&hash), encode(&doc)?)
+            .await?
+        {
+            return Err(AuthError::Conflict(code_key(&hash)));
+        }
+        Ok(code)
     }
 
     /// Trades a login code for its user. The code is spent by any attempt, right or wrong,
     /// so a verifier can't be guessed against it.
     pub async fn redeem_code(&self, code: &str, verifier: &str, port: u16) -> Result<Option<User>> {
         let hash = secret::sha256_hex(code);
-        let verifier = verifier.to_owned();
-        self.with_conn(move |conn| {
-            let row = conn
-                .query_row(
-                    "UPDATE auth_codes SET used = 1 WHERE hash = ?1 AND used = 0
-                     RETURNING user_id, challenge, port, expires_at",
-                    params![hash],
-                    |r| {
-                        Ok((
-                            r.get::<_, i64>("user_id")?,
-                            r.get::<_, String>("challenge")?,
-                            r.get::<_, i64>("port")?,
-                            r.get::<_, i64>("expires_at")?,
-                        ))
-                    },
-                )
-                .optional()?;
-            let Some((user_id, challenge, saved_port, expires_at)) = row else {
-                return Ok(None);
-            };
-            let fresh = expires_at >= now();
-            let same_port = saved_port == i64::from(port);
-            if !(fresh && same_port && secret::pkce_matches(&verifier, &challenge)) {
-                return Ok(None);
-            }
-            let user = conn
-                .query_row(
-                    "SELECT id, email, name, disabled FROM users WHERE id = ?1",
-                    params![user_id],
-                    Self::user,
-                )
-                .optional()?;
-            Ok(user.filter(|u| !u.disabled))
-        })
-        .await
+        let Some(doc) = self.spend_code(&code_key(&hash)).await? else {
+            return Ok(None);
+        };
+        let fresh = doc.expires_at >= now();
+        let same_port = doc.port == port;
+        if !(fresh && same_port && secret::pkce_matches(verifier, &doc.challenge)) {
+            return Ok(None);
+        }
+        let user = self.get_user_doc(&doc.email).await?;
+        Ok(user.filter(|u| !u.disabled).map(|u| u.to_user()))
     }
 
     /// A new CLI token for `user`. Returns it and its expiry.
@@ -466,24 +600,42 @@ impl AuthStore {
         label: &str,
         ttl: Duration,
     ) -> Result<(String, DateTime<Utc>)> {
+        let email = normalize_email(&user.email)?;
+        let Some(user_doc) = self.get_user_doc(&email).await? else {
+            return Err(AuthError::Invalid(format!("no account for {email}")));
+        };
         let token = secret::random_token("vlr_");
         let hash = secret::sha256_hex(&token);
-        let user_id = user.id;
-        let expires = now() + ttl.as_secs() as i64;
+        let created = now();
+        let expires = created + ttl.as_secs() as i64;
         let label: String = label.trim().chars().take(100).collect();
         let label = if label.is_empty() {
             "cli".to_owned()
         } else {
             label
         };
-        self.with_conn(move |conn| {
-            conn.execute(
-                "INSERT INTO tokens (hash, user_id, label, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![hash, user_id, label, now(), expires],
-            )?;
-            Ok((token, ts(expires)))
-        })
-        .await
+        let doc = TokenDoc {
+            email: email.clone(),
+            label,
+            created_at: created,
+            expires_at: expires,
+            last_used_at: None,
+            revoked: false,
+            generation: user_doc.token_generation,
+        };
+        // Write the user -> token index marker before the token itself so a crash in between
+        // never leaves an unindexed live token.
+        self.store
+            .put(&user_token_key(&email, &hash), b"{}".to_vec())
+            .await?;
+        if !self
+            .store
+            .put_if_absent(&token_key(&hash), encode(&doc)?)
+            .await?
+        {
+            return Err(AuthError::Conflict(token_key(&hash)));
+        }
+        Ok((token, ts(expires)))
     }
 
     /// The enabled user a live (unrevoked, unexpired) token belongs to.
@@ -492,68 +644,101 @@ impl AuthStore {
             return Ok(None);
         }
         let hash = secret::sha256_hex(token);
-        self.with_conn(move |conn| {
-            let user = conn
-                .query_row(
-                    "SELECT u.id, u.email, u.name, u.disabled FROM tokens t JOIN users u ON u.id = t.user_id
-                     WHERE t.hash = ?1 AND t.revoked = 0 AND t.expires_at > ?2 AND u.disabled = 0",
-                    params![hash, now()],
-                    Self::user,
-                )
-                .optional()?;
-            let Some(user) = user else {
-                return Ok(None);
-            };
-            // At most one write a minute per token.
-            conn.execute(
-                "UPDATE tokens SET last_used_at = ?1 WHERE hash = ?2
-                 AND (last_used_at IS NULL OR last_used_at < ?1 - 60)",
-                params![now(), hash],
-            )?;
-            Ok(Some(user))
-        })
-        .await
+        let key = token_key(&hash);
+        let Some(bytes) = self.store.get(&key).await? else {
+            return Ok(None);
+        };
+        let doc: TokenDoc = decode(&bytes)?;
+        let current = now();
+        if doc.revoked || doc.expires_at <= current {
+            return Ok(None);
+        }
+        let Some(user) = self.get_user_doc(&doc.email).await? else {
+            return Ok(None);
+        };
+        if user.disabled || doc.generation < user.token_generation {
+            return Ok(None);
+        }
+        // At most one write a minute per token.
+        if doc.last_used_at.is_none_or(|t| t < current - 60) {
+            self.touch_token(&key, current).await?;
+        }
+        Ok(Some(user.to_user()))
     }
 
     pub async fn revoke_token(&self, token: &str) -> Result<bool> {
         let hash = secret::sha256_hex(token);
-        self.with_conn(move |conn| {
-            let n = conn.execute(
-                "UPDATE tokens SET revoked = 1 WHERE hash = ?1 AND revoked = 0",
-                params![hash],
-            )?;
-            Ok(n > 0)
-        })
-        .await
+        let key = token_key(&hash);
+        let Some(bytes) = self.store.get(&key).await? else {
+            return Ok(false);
+        };
+        let initial: TokenDoc = decode(&bytes)?;
+        if initial.revoked {
+            return Ok(false);
+        }
+        let min_gen = self
+            .get_user_doc(&initial.email)
+            .await?
+            .map_or(u64::MAX, |u| u.token_generation);
+        let changed = self
+            .cas_update::<TokenDoc, _, _>(&key, |doc| {
+                if doc.revoked {
+                    CasAction::Keep(false)
+                } else {
+                    let was_live = doc.generation >= min_gen;
+                    doc.revoked = true;
+                    CasAction::Write(was_live)
+                }
+            })
+            .await?;
+        Ok(changed.unwrap_or(false))
     }
 
     pub async fn revoke_user_tokens(&self, email: &str) -> Result<u64> {
         let email = normalize_email(email)?;
-        self.with_conn(move |conn| revoke_user_tokens_on(conn, &email))
-            .await
+        let key = user_key(&email);
+        let updated = self
+            .cas_update::<UserDoc, _, _>(&key, |doc| {
+                doc.token_generation = doc.token_generation.saturating_add(1);
+                CasAction::Write(doc.token_generation)
+            })
+            .await?;
+        let Some(new_gen) = updated else {
+            return Ok(0);
+        };
+        self.mark_tokens_revoked(&email, new_gen).await
     }
 
     pub async fn list_tokens(&self, email: &str) -> Result<Vec<TokenInfo>> {
         let email = normalize_email(email)?;
-        self.with_conn(move |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT t.label, t.created_at, t.expires_at, t.last_used_at, t.revoked
-                 FROM tokens t JOIN users u ON u.id = t.user_id WHERE u.email = ?1
-                 ORDER BY t.created_at DESC",
-            )?;
-            let rows = stmt.query_map(params![email], |r| {
-                Ok(TokenInfo {
-                    label: r.get("label")?,
-                    created_at: ts(r.get("created_at")?),
-                    expires_at: ts(r.get("expires_at")?),
-                    last_used_at: r.get::<_, Option<i64>>("last_used_at")?.map(ts),
-                    revoked: r.get::<_, i64>("revoked")? != 0,
-                })
-            })?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(Into::into)
-        })
-        .await
+        let Some(user) = self.get_user_doc(&email).await? else {
+            return Ok(Vec::new());
+        };
+        let hashes = self.user_token_hashes(&email).await?;
+        let docs = try_join_all(hashes.into_iter().map(|hash| {
+            let key = token_key(&hash);
+            async move {
+                let Some(bytes) = self.store.get(&key).await? else {
+                    return Ok(None);
+                };
+                let doc: TokenDoc = decode(&bytes)?;
+                Ok::<Option<(i64, String, TokenInfo)>, AuthError>(Some((
+                    doc.created_at,
+                    hash,
+                    TokenInfo {
+                        label: doc.label,
+                        created_at: ts(doc.created_at),
+                        expires_at: ts(doc.expires_at),
+                        last_used_at: doc.last_used_at.map(ts),
+                        revoked: doc.revoked || doc.generation < user.token_generation,
+                    },
+                )))
+            }
+        }))
+        .await?;
+        let mut items: Vec<_> = docs.into_iter().flatten().collect();
+        items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        Ok(items.into_iter().map(|(_, _, info)| info).collect())
     }
 }
 
@@ -574,8 +759,7 @@ mod tests {
 
     #[test]
     fn verifies_hashes_from_argon2_0_5() {
-        // Made by argon2 0.5.3 (before the 0.6 upgrade): accounts already in auth.db must still
-        // sign in.
+        // Made by argon2 0.5.3 (before the 0.6 upgrade): existing PHC hashes must still sign in.
         let old = "$argon2id$v=19$m=19456,t=2,p=1$1Ee+kta3AnbYfFtv3+2jqQ$pKjnCAA67dUGmUZYmalhZf/qFXq4LDHzIe30e0gWY6I";
         assert!(verify_password("correct horse battery staple", old));
         assert!(!verify_password("correct horse battery stapler", old));
@@ -679,13 +863,10 @@ mod tests {
 
         // Expired.
         let code = store.create_code(&alice, &challenge, 50001).await.unwrap();
-        store
-            .with_conn(|conn| {
-                conn.execute("UPDATE auth_codes SET expires_at = 0", [])?;
-                Ok(())
-            })
-            .await
-            .unwrap();
+        let key = code_key(&secret::sha256_hex(&code));
+        let mut doc: CodeDoc = decode(&store.store.get(&key).await.unwrap().unwrap()).unwrap();
+        doc.expires_at = 0;
+        store.store.put(&key, encode(&doc).unwrap()).await.unwrap();
         assert_eq!(
             store.redeem_code(&code, &verifier, 50001).await.unwrap(),
             None
@@ -709,22 +890,19 @@ mod tests {
         let listed = store.list_tokens("alice@example.com").await.unwrap();
         assert_eq!(listed.len(), 1);
         assert!(listed[0].last_used_at.is_some());
-        // Only the hash is stored.
-        let tok = token.clone();
-        let stored: i64 = store
-            .with_conn(move |conn| {
-                conn.query_row(
-                    "SELECT COUNT(*) FROM tokens WHERE hash = ?1",
-                    params![tok],
-                    |r| r.get(0),
-                )
-                .map_err(Into::into)
-            })
-            .await
-            .unwrap();
-        assert_eq!(stored, 0);
+
+        // Only the hash is stored: the raw token never appears in any object key or body.
+        for key in store.store.list("", true).await.unwrap() {
+            assert!(!key.contains(&token), "raw token in key {key}");
+            let body = store.store.get(&key).await.unwrap().unwrap();
+            assert!(
+                !String::from_utf8_lossy(&body).contains(&token),
+                "raw token in body of {key}"
+            );
+        }
 
         assert!(store.revoke_token(&token).await.unwrap());
+        assert!(!store.revoke_token(&token).await.unwrap());
         assert_eq!(store.user_for_token(&token).await.unwrap(), None);
 
         let (token, _) = store
@@ -746,12 +924,65 @@ mod tests {
             None,
             "reset revokes"
         );
+        assert!(
+            !store.revoke_token(&token).await.unwrap(),
+            "already revoked by reset"
+        );
+
+        // Disabling revokes tokens, and re-enabling keeps those old tokens revoked while
+        // allowing fresh ones.
+        let (before_disable, _) = store
+            .issue_token(&alice, "old", DEFAULT_TOKEN_TTL)
+            .await
+            .unwrap();
+        assert!(store.set_disabled("alice@example.com", true).await.unwrap());
+        assert!(
+            store
+                .set_disabled("alice@example.com", false)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.user_for_token(&before_disable).await.unwrap(),
+            None,
+            "old token stays revoked after re-enable"
+        );
+        let (after_enable, _) = store
+            .issue_token(&alice, "new", DEFAULT_TOKEN_TTL)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.user_for_token(&after_enable).await.unwrap(),
+            Some(alice.clone())
+        );
+        assert_eq!(
+            store.revoke_user_tokens("alice@example.com").await.unwrap(),
+            1
+        );
+        assert_eq!(
+            store.revoke_user_tokens("alice@example.com").await.unwrap(),
+            0
+        );
+        assert_eq!(store.user_for_token(&after_enable).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn concurrent_redeem_spends_code_once() {
+        let (store, alice) = store_with_alice().await;
+        let verifier = secret::random_verifier();
+        let challenge = secret::pkce_challenge(&verifier);
+        let code = store.create_code(&alice, &challenge, 50001).await.unwrap();
+        let (a, b) = tokio::join!(
+            store.redeem_code(&code, &verifier, 50001),
+            store.redeem_code(&code, &verifier, 50001),
+        );
+        let winners = [a.unwrap(), b.unwrap()].into_iter().flatten().count();
+        assert_eq!(winners, 1);
     }
 
     #[test]
     fn principals() {
         let user = User {
-            id: 1,
             email: "a@example.com".into(),
             name: "A".into(),
             disabled: false,
@@ -764,18 +995,24 @@ mod tests {
         assert_eq!(p.actor().as_deref(), Some("a@example.com"));
     }
 
+    /// Accounts and tokens survive reopening on local disk (standing in for RustFS).
     #[tokio::test]
-    async fn open_persists_accounts_on_disk() {
+    async fn on_disk_persists_accounts_and_tokens() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("nested/auth.db");
-        let store = AuthStore::open(&path).await.unwrap();
-        store
+        let path = dir.path().join("nested/auth");
+        let store = AuthStore::on_disk(&path).await.unwrap();
+        let alice = store
             .add_user("alice@example.com", "Alice", PW)
+            .await
+            .unwrap();
+        let (token, _) = store
+            .issue_token(&alice, "laptop", DEFAULT_TOKEN_TTL)
             .await
             .unwrap();
         drop(store);
 
-        let reopened = AuthStore::open(&path).await.unwrap();
+        let reopened = AuthStore::on_disk(&path).await.unwrap();
+        assert!(reopened.has_users().await.unwrap());
         assert_eq!(reopened.list_users().await.unwrap().len(), 1);
         assert!(
             reopened
@@ -784,5 +1021,124 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+        assert_eq!(
+            reopened.user_for_token(&token).await.unwrap(),
+            Some(alice.clone())
+        );
+        assert_eq!(
+            reopened
+                .list_tokens("alice@example.com")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    /// End-to-end account lifecycle on RustFS, including `If-None-Match: *` uniqueness and
+    /// `If-Match` single-use code redemption across two independent stores.
+    ///
+    /// Needs RustFS (`just docker-rustfs-up` or `just native-rustfs` + `VALERIE_S3_*`), then
+    /// `just test-rustfs`.
+    #[tokio::test]
+    #[ignore = "requires RustFS"]
+    async fn rustfs_round_trip() {
+        let base = std::env::var("VALERIE_TEST_WAREHOUSE")
+            .unwrap_or_else(|_| "s3://valerie-warehouse/test".to_owned());
+        let warehouse = format!(
+            "{}/auth-{}",
+            base.trim_end_matches('/'),
+            valerie_types::RunId::new()
+        );
+        let cfg = CatalogConfig::s3(
+            warehouse,
+            valerie_storage::S3Config {
+                endpoint: std::env::var("VALERIE_S3_ENDPOINT")
+                    .unwrap_or_else(|_| "http://localhost:9000".to_owned()),
+                region: "us-east-1".to_owned(),
+                path_style: true,
+            },
+        );
+
+        let store = AuthStore::open(&cfg).await.expect("RustFS reachable");
+        assert!(store.store.supports_if_match());
+        assert!(!store.has_users().await.unwrap());
+
+        let alice = store
+            .add_user("alice@example.com", "Alice", PW)
+            .await
+            .unwrap();
+        assert!(store.has_users().await.unwrap());
+        assert!(
+            store
+                .add_user("alice@example.com", "Duplicate", PW)
+                .await
+                .is_err(),
+            "If-None-Match: * refuses duplicate accounts"
+        );
+
+        // Two separate AuthStore instances race to redeem the same login code on RustFS.
+        let other = AuthStore::open(&cfg).await.unwrap();
+        let verifier = secret::random_verifier();
+        let challenge = secret::pkce_challenge(&verifier);
+        let code = store.create_code(&alice, &challenge, 50001).await.unwrap();
+        let (a, b) = tokio::join!(
+            store.redeem_code(&code, &verifier, 50001),
+            other.redeem_code(&code, &verifier, 50001),
+        );
+        let winners = [a.unwrap(), b.unwrap()].into_iter().flatten().count();
+        assert_eq!(winners, 1, "If-Match guarantees single-use across stores");
+
+        let (token, _) = store
+            .issue_token(&alice, "workstation", DEFAULT_TOKEN_TTL)
+            .await
+            .unwrap();
+        // A freshly opened store sees the account and authenticates + records last_used_at.
+        let reopened = AuthStore::open(&cfg).await.unwrap();
+        assert_eq!(reopened.list_users().await.unwrap(), vec![alice.clone()]);
+        assert_eq!(
+            reopened.user_for_token(&token).await.unwrap(),
+            Some(alice.clone())
+        );
+        let listed = reopened.list_tokens("alice@example.com").await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].last_used_at.is_some());
+
+        // Password reset revokes tokens, visible from another store immediately.
+        assert!(
+            store
+                .set_password("alice@example.com", "new very long password")
+                .await
+                .unwrap()
+        );
+        assert_eq!(reopened.user_for_token(&token).await.unwrap(), None);
+
+        let (t2, _) = reopened
+            .issue_token(&alice, "second", DEFAULT_TOKEN_TTL)
+            .await
+            .unwrap();
+        assert!(
+            reopened
+                .set_disabled("alice@example.com", true)
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.user_for_token(&t2).await.unwrap(), None);
+        assert!(
+            reopened
+                .set_disabled("alice@example.com", false)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.user_for_token(&t2).await.unwrap(),
+            None,
+            "disabled-revoked token stays revoked after re-enable"
+        );
+
+        // Clean up the throwaway test prefix.
+        for key in store.store.list("", true).await.unwrap() {
+            store.store.delete(&key).await.unwrap();
+        }
     }
 }

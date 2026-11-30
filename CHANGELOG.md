@@ -10,6 +10,37 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and valerie adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (pre-1.0: MINOR bumps may include breaking changes).
 
+## [0.2.0] - 2026-11-30
+
+### Added
+
+- `valerie` CLI: interactive slash-command autocomplete at both the `setup>` and `>` prompts.
+  Typing `/` opens a live filterable menu below the prompt (`Up`/`Down` or `Shift-Tab` to select,
+  `Tab`/`Right`/`Enter` to accept, `Esc` to dismiss), completes `/model <id>` against known
+  gateway models, and shows inline usage hints for `/backend` and `/token`.
+- `valerie-core`: `pricing::known_models()` exposing the gateway's known first-party model IDs
+  from a unified pricing table.
+- `valerie-storage`: `ObjectStore::open_dir` is now public so subsystems can store objects under
+  `<warehouse>/<dir>/`.
+
+### Changed
+
+- `valerie-backend` (breaking): built-in accounts, CLI tokens and single-use PKCE login codes now
+  live on S3/RustFS under `<warehouse>/auth/` (or in memory when `[storage] catalog = "memory"`),
+  using `If-None-Match: *` for unique emails and `If-Match` compare-and-swap for updates and
+  single-use code redemption. `rusqlite` and all SQLite usage have been removed. Older configs
+  with `[auth] db = ...` still load with a warning, but existing `auth.db` files are no longer
+  used (accounts must be recreated on RustFS), and `valerie-backend users`/`tokens` require
+  `catalog = "s3"`.
+
+### Fixed
+
+- `valerie-backend`: update live run token and cost totals in `RunSink::emit` in lockstep with
+  publishing events to the hub, so live readers never see a `Usage` event ahead of the run's
+  summary totals.
+- `valerie-storage`: treat empty `VALERIE_S3_ACCESS_KEY_ID` / `VALERIE_S3_SECRET_ACCESS_KEY`
+  environment variables as missing instead of passing empty credentials to OpenDAL.
+
 ## [0.1.0] - 2026-11-27
 
 ### Added

@@ -19,7 +19,7 @@ use crate::state::AppState;
 #[derive(Debug)]
 pub(crate) enum AuthFailure {
     Unauthorized,
-    /// The accounts database failed.
+    /// The accounts store failed.
     Internal,
 }
 

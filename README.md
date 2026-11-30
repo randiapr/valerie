@@ -122,6 +122,7 @@ current metadata file is a small object in the warehouse bucket:
 <warehouse>/catalog/<namespace>/<table>.table     {"metadata_location": ...}
 <warehouse>/tables/<namespace>/<table>/           Iceberg metadata and Parquet data files
 <warehouse>/objects/compression/v1/...            originals of compressed tool output
+<warehouse>/auth/                                 accounts, CLI tokens and one-time login codes
 ```
 
 - A commit writes a new metadata file, then swaps the table's pointer with `If-Match` on the
@@ -169,8 +170,12 @@ Active runs and open sessions are served from memory, so the dashboard never wai
 - An index with more records than the table is kept: with the in-memory catalog the table
   starts empty on every restart.
 
-**Accounts** live outside Iceberg, because they need updates: `<data_dir>/auth.db` (SQLite,
-mode 0600) holds accounts, tokens and login codes. This is the backend's only SQLite database.
+**Accounts** live on RustFS too, outside Iceberg (because they need updates and revocation):
+`<warehouse>/auth/` holds accounts (`users/`), CLI tokens (`tokens/`, indexed under
+`user_tokens/`) and one-time login codes (`codes/`), using `If-None-Match: *` for unique emails
+and `If-Match` for atomic updates and single-use code redemption. With `catalog = "memory"`, they
+live in memory like the rest of storage. Older configs with `[auth] db = ...` still load with a
+warning; the old `auth.db` SQLite file is no longer used. There is no SQLite anywhere in valerie.
 
 **Moving from the SQLite catalog.** Older configs used `catalog = "sql"` with a `uri`. They still
 load (as `catalog = "s3"`), with a warning that `uri` is ignored. The tables start empty on the

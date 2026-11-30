@@ -96,10 +96,18 @@ fn read_password(from_stdin: bool) -> anyhow::Result<String> {
 }
 
 async fn admin(cfg: &Config, command: Command) -> anyhow::Result<()> {
-    let path = cfg.auth_db();
-    let auth = AuthStore::open(&path)
+    if matches!(cfg.storage.catalog, storage::CatalogConfig::Memory) {
+        bail!(
+            "storage.catalog = memory has no persistent account store; \
+             pass --config with `[storage] catalog = \"s3\"` (RustFS)"
+        );
+    }
+    for warning in cfg.warnings() {
+        tracing::warn!("{warning}");
+    }
+    let auth = AuthStore::open(&cfg.storage.catalog)
         .await
-        .with_context(|| format!("opening {}", path.display()))?;
+        .context("opening the account store")?;
     match command {
         Command::Users { command } => match command {
             UsersCommand::Add {
@@ -175,17 +183,24 @@ async fn main() -> anyhow::Result<()> {
 
     let args = Args::parse();
     let cfg = Config::load(args.config.as_deref())?;
-    std::fs::create_dir_all(&cfg.data_dir)
-        .with_context(|| format!("creating data dir {}", cfg.data_dir.display()))?;
     if let Some(command) = args.command {
         return admin(&cfg, command).await;
     }
+    std::fs::create_dir_all(&cfg.data_dir)
+        .with_context(|| format!("creating data dir {}", cfg.data_dir.display()))?;
     let data_dir = cfg.data_dir.canonicalize()?;
 
+    if matches!(cfg.storage.catalog, storage::CatalogConfig::Memory) {
+        tracing::warn!("storage.catalog = memory: runs and accounts are lost on restart");
+    }
+    for warning in cfg.warnings() {
+        tracing::warn!("{warning}");
+    }
+
     let auth = Arc::new(
-        AuthStore::open(&cfg.auth_db())
+        AuthStore::open(&cfg.storage.catalog)
             .await
-            .with_context(|| format!("opening {}", cfg.auth_db().display()))?,
+            .context("opening the account store")?,
     );
     let api_token = std::env::var(ENV_API_TOKEN).ok().filter(|t| !t.is_empty());
     if api_token.is_none() && !auth.has_users().await? {
@@ -193,12 +208,6 @@ async fn main() -> anyhow::Result<()> {
             "no {ENV_API_TOKEN} and no accounts: API authentication is DISABLED \
              (add one with `valerie-backend users add`)"
         );
-    }
-    if matches!(cfg.storage.catalog, storage::CatalogConfig::Memory) {
-        tracing::warn!("storage.catalog = memory: runs are lost on restart");
-    }
-    for warning in cfg.warnings() {
-        tracing::warn!("{warning}");
     }
 
     let rtk = Rtk::detect(cfg.rtk_path.clone());
