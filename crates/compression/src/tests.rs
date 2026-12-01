@@ -187,6 +187,43 @@ async fn later_calls_reuse_the_stored_block() {
 }
 
 #[tokio::test]
+async fn duplicate_blocks_in_one_request_store_once() {
+    let (c, storage) = compressor().await;
+    let run = RunId::new();
+    let log = noisy_log();
+    let mut body = anthropic_body(&[("t1", "shell", &log), ("t2", "shell", &log)]);
+    let stats = c.rewrite(run, Dialect::Anthropic, &mut body).await;
+    assert_eq!(stats.shortened, 2);
+    assert_eq!(result_text(&body, 0), result_text(&body, 1));
+    c.flush().await.unwrap();
+
+    let q = valerie_storage::Query::new(storage.catalog.clone())
+        .await
+        .unwrap();
+    let batches = q
+        .sql(
+            &format!(
+                "SELECT COUNT(*) AS n FROM {}",
+                valerie_storage::query::table("compressed_blocks")
+            ),
+            vec![],
+        )
+        .await
+        .unwrap();
+    let n: i64 = batches
+        .iter()
+        .map(|b| {
+            valerie_storage::Cols(b)
+                .i64_or_zero("n")
+                .unwrap()
+                .iter()
+                .sum::<i64>()
+        })
+        .sum();
+    assert_eq!(n, 1, "one compressed_blocks row for two identical outputs");
+}
+
+#[tokio::test]
 async fn small_output_is_only_normalized() {
     let (c, _) = compressor().await;
     let noisy: String = (0..30)

@@ -38,10 +38,11 @@ pub fn shorten(original: &str, id: BlockId, min_tokens: u64) -> Option<Shortened
     if estimate(&normalized) < min_tokens {
         return None;
     }
-    let shape = shape::classify(&normalized, &shape::stats(&normalized));
-    let rendered = render::render(&normalized, shape, min_tokens)?;
+    let (header, body) = split_shell_header(&normalized);
+    let shape = shape::classify(body, &shape::stats(body));
+    let rendered = render::render(body, shape, min_tokens)?;
     let original_tokens = estimate(original);
-    let text = format!("{}{}", rendered.body, marker(id, original_tokens));
+    let text = format!("{header}{}{}", rendered.body, marker(id, original_tokens));
     let tokens = estimate(&text);
     // A retrieve costs a round trip; below a 20% saving it is not worth risking one.
     if tokens * 5 > original_tokens * 4 {
@@ -54,6 +55,27 @@ pub fn shorten(original: &str, id: BlockId, min_tokens: u64) -> Option<Shortened
         shape,
         strategy: rendered.strategy,
     })
+}
+
+/// Splits a leading `ShellHeader` (`exit_code: …\n[rtk_command: …\n]---\n`) from the command
+/// output body so classification and rendering see the real output while keeping the header.
+fn split_shell_header(text: &str) -> (&str, &str) {
+    if !text.starts_with("exit_code: ") {
+        return ("", text);
+    }
+    let mut offset = 0;
+    for (idx, line) in text.split('\n').enumerate() {
+        let next = (offset + line.len() + 1).min(text.len());
+        if idx > 0 && line == "---" {
+            return (&text[..next], &text[next..]);
+        }
+        // `exit_code:`, optional `rtk_command:`, then `---`.
+        if idx >= 2 {
+            break;
+        }
+        offset = next;
+    }
+    ("", text)
 }
 
 #[cfg(test)]
@@ -85,5 +107,25 @@ mod tests {
         let log = big_log();
         let once = shorten(&log, BlockId::of(&log), 1_500).unwrap().text;
         assert_eq!(shorten(&once, BlockId::of(&once), 10), None);
+    }
+
+    #[test]
+    fn shell_header_is_preserved_and_json_body_is_classified() {
+        let payload = serde_json::to_string_pretty(
+            &(0..200)
+                .map(|i| serde_json::json!({"id": i, "name": format!("resource_{i}")}))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let raw = format!("exit_code: 0\n---\n{payload}");
+        let shortened = shorten(&raw, BlockId::of(&raw), 1_500).expect("shortened");
+        assert_eq!(shortened.shape, Shape::Json);
+        assert_eq!(shortened.strategy, "json");
+        assert!(
+            shortened
+                .text
+                .starts_with("exit_code: 0\n---\n[JSON array of 200 items")
+        );
+        assert!(shortened.text.contains("resource_0"));
     }
 }

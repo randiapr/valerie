@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use valerie_types::tool_names;
 
 use crate::exec::{ExecLimits, run_shell};
-use crate::rtk::{Rewrite, Rtk};
+use crate::rtk::{RecallOptions, Rewrite, Rtk};
 use crate::workspace::Workspace;
 
 /// Shared by every tool of one run.
@@ -461,6 +461,14 @@ impl Tool for EditFileTool {
 #[derive(Debug, Deserialize)]
 pub struct RecallArgs {
     hash: String,
+    #[serde(default)]
+    full: bool,
+    #[serde(default)]
+    from: Option<usize>,
+    #[serde(default)]
+    lines: Option<usize>,
+    #[serde(default)]
+    grep: Option<String>,
 }
 
 pub struct RecallTool(pub Arc<ToolEnv>);
@@ -472,14 +480,22 @@ impl Tool for RecallTool {
     type Error = ToolError;
 
     fn description(&self) -> String {
-        "Fetch command output that rtk elided, by the hash shown in a `rtk recall <hash>` hint."
+        "Fetch command output that rtk elided, by the hash shown in a `rtk recall <hash>` hint. \
+         Optionally narrow it with `grep` (regex/substring), `from` (1-based line), `lines` \
+         (first N lines), or pass `full: true` for the complete stored output."
             .to_owned()
     }
 
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
-            "properties": {"hash": {"type": "string", "description": "The hash from the hint."}},
+            "properties": {
+                "hash": {"type": "string", "description": "The hash from the hint."},
+                "full": {"type": "boolean", "description": "Return the complete output, not just the elided portion."},
+                "from": {"type": "integer", "minimum": 1, "description": "Start from this 1-based line of the full output (conflicts with `lines`)."},
+                "lines": {"type": "integer", "minimum": 1, "description": "Return only the first N lines of the full output (conflicts with `from`)."},
+                "grep": {"type": "string", "description": "Filter recalled lines by regex (falls back to literal match)."}
+            },
             "required": ["hash"],
             "additionalProperties": false
         })
@@ -496,9 +512,28 @@ impl Tool for RecallTool {
                 "`hash` must be the alphanumeric hash from the hint",
             ));
         }
+        if args.from.is_some() && args.lines.is_some() {
+            return Err(ToolError::invalid(
+                "`from` and `lines` cannot be used together",
+            ));
+        }
+        if matches!(args.from, Some(0)) || matches!(args.lines, Some(0)) {
+            return Err(ToolError::invalid("`from` and `lines` must be >= 1"));
+        }
+        let grep = args
+            .grep
+            .as_deref()
+            .map(str::trim)
+            .filter(|g| !g.is_empty());
+        let opts = RecallOptions {
+            full: args.full,
+            from: args.from,
+            lines: args.lines,
+            grep,
+        };
         self.0
             .rtk
-            .recall(hash, self.0.workspace.root())
+            .recall_with(hash, opts, self.0.workspace.root())
             .await
             .map_err(|e| ToolError::new(ToolErrorKind::NotFound, e))
     }
@@ -853,5 +888,55 @@ mod tests {
             gateway.contains("retrieve") && !gateway.contains("rtk"),
             "{gateway}"
         );
+    }
+
+    #[tokio::test]
+    async fn recall_validates_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = RecallTool(env(dir.path()));
+        let bad_hash = tool
+            .call(
+                &mut ToolContext::default(),
+                RecallArgs {
+                    hash: "../bad".into(),
+                    full: false,
+                    from: None,
+                    lines: None,
+                    grep: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(bad_hash.message.contains("alphanumeric"));
+
+        let conflict = tool
+            .call(
+                &mut ToolContext::default(),
+                RecallArgs {
+                    hash: "abc123".into(),
+                    full: false,
+                    from: Some(10),
+                    lines: Some(20),
+                    grep: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(conflict.message.contains("cannot be used together"));
+
+        let zero = tool
+            .call(
+                &mut ToolContext::default(),
+                RecallArgs {
+                    hash: "abc123".into(),
+                    full: false,
+                    from: Some(0),
+                    lines: None,
+                    grep: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(zero.message.contains(">= 1"));
     }
 }

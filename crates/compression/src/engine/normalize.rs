@@ -40,10 +40,17 @@ pub fn clean(text: &str) -> Cow<'_, str> {
             out.push('\n');
         }
         let line = line.strip_suffix('\r').unwrap_or(line);
-        // A progress bar redraws itself with `\r`: only the last state was ever visible.
-        let visible = line.rsplit('\r').next().unwrap_or(line);
-        let stripped = strip_ansi(visible);
-        out.push_str(stripped.trim_end());
+        // A progress bar redraws itself with `\r`: keep the last non-blank visible state so a
+        // trailing `\r` or clear-line sequence (`\r\x1b[K`) does not erase the completed line.
+        let cleaned = if line.contains('\r') {
+            line.rsplit('\r')
+                .map(|seg| strip_ansi(seg).into_owned())
+                .find(|s| !s.trim().is_empty())
+                .unwrap_or_default()
+        } else {
+            strip_ansi(line).into_owned()
+        };
+        out.push_str(cleaned.trim_end());
     }
     Cow::Owned(out)
 }
@@ -153,6 +160,15 @@ mod tests {
     fn crlf_lines_are_not_emptied() {
         let s = long("first line\r\nsecond line\r\nthird line");
         assert!(normalize(&s).starts_with("first line\nsecond line\nthird line\n"));
+    }
+
+    #[test]
+    fn trailing_cr_or_clear_line_does_not_erase_progress() {
+        let s = long("10%\r50%\r100%\r\r\nDownloading\rDone\r\u{1b}[K\n   \r   ");
+        let n = normalize(&s);
+        assert!(n.starts_with("100%\nDone\n\n"), "{n}");
+        assert!(!n.contains(['\u{1b}', '\r']));
+        assert_eq!(normalize(&n), n);
     }
 
     #[test]

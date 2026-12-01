@@ -7973,7 +7973,7 @@ dependencies = [
 
 [[package]]
 name = "valerie-backend"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -8016,7 +8016,7 @@ dependencies = [
 
 [[package]]
 name = "valerie-bench"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -8036,7 +8036,7 @@ dependencies = [
 
 [[package]]
 name = "valerie-cli"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -8065,7 +8065,7 @@ dependencies = [
 
 [[package]]
 name = "valerie-compression"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "futures",
  "jiff 1.0.3",
@@ -8081,7 +8081,7 @@ dependencies = [
 
 [[package]]
 name = "valerie-core"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "axum",
  "futures",
@@ -8101,7 +8101,7 @@ dependencies = [
 
 [[package]]
 name = "valerie-dashboard"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "console_error_panic_hook",
  "futures",
@@ -8119,7 +8119,7 @@ dependencies = [
 
 [[package]]
 name = "valerie-memory"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -8136,7 +8136,7 @@ dependencies = [
 
 [[package]]
 name = "valerie-storage"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8158,7 +8158,7 @@ dependencies = [
 
 [[package]]
 name = "valerie-types"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "jiff 1.0.3",
  "serde",

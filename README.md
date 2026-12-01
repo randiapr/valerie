@@ -270,7 +270,7 @@ Ctrl-D ends the session. The CLI's settings (`backend_url`, `model`, `max_turns`
 
 `backend`, `cli` and `bench` each have a `crates/<crate>/Dockerfile` (built from the repo root).
 - **The backend image** runs on `debian:trixie-slim` with `sh`, `git` and `rtk`, which is what
-  server-side runs need next to the backend. rtk is built from a pinned commit (`v1.2.1`) as its
+  server-side runs need next to the backend. rtk is built from a pinned commit (`v1.3.0`) as its
   Apache-2.0 edition (`--no-default-features`); the build fails if rtk's BUSL-1.1 engine comes
   back into its dependency graph. rtk's license is at `/usr/share/licenses/rtk/LICENSE` in the
   image, and valerie's `LICENSE` and `NOTICE` are next to it.

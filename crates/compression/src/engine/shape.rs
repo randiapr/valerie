@@ -25,7 +25,7 @@ const PREFIX_LEN: usize = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shape {
-    /// A JSON object or array on a few lines.
+    /// A JSON object or array (minified or pretty-printed).
     Json,
     /// One or a few very long lines that are not JSON (minified code, base64, …).
     Dense,
@@ -111,14 +111,15 @@ pub fn stats(text: &str) -> Stats {
 }
 
 pub fn classify(text: &str, s: &Stats) -> Shape {
-    if s.nonblank <= DENSE_MAX_LINES && s.chars > DENSE_MIN_CHARS {
-        return if looks_like_json(text) {
-            Shape::Json
-        } else {
-            Shape::Dense
-        };
+    // Check JSON before Dense and Nested: pretty-printed JSON has high indent spread, and
+    // outlining it would collapse an array/object to bare brackets instead of showing its schema.
+    if looks_like_json(text) {
+        return Shape::Json;
     }
-    // Checked first: cutting code like a log costs the model a paging loop to get it back.
+    if s.nonblank <= DENSE_MAX_LINES && s.chars > DENSE_MIN_CHARS {
+        return Shape::Dense;
+    }
+    // Checked before Repetitive/Flat: cutting code like a log costs a paging loop to recover.
     if s.indent_sd >= NESTED_INDENT_SD {
         return Shape::Nested;
     }
@@ -193,6 +194,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(shape(&json), Shape::Json);
+        let pretty = serde_json::to_string_pretty(
+            &(0..100)
+                .map(|i| serde_json::json!({"id": i, "name": format!("item {i}")}))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(shape(&pretty), Shape::Json);
         assert_eq!(shape(&"QUJD".repeat(400)), Shape::Dense);
     }
 

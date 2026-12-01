@@ -24,11 +24,11 @@ use super::tokens::estimate;
 
 /// Lines kept from the start and end by `head-tail`.
 const HEAD_LINES: usize = 20;
-const TAIL_LINES: usize = 10;
+const TAIL_LINES: usize = 20;
 /// Lines kept from the middle by `head-tail` because they look like errors or warnings.
 const MAX_SIGNAL_LINES: usize = 24;
 /// Words that make a line worth keeping from the middle of a log (matched lowercase).
-const SIGNALS: [&str; 9] = [
+const SIGNALS: [&str; 14] = [
     "error",
     "fail",
     "panic",
@@ -38,6 +38,11 @@ const SIGNALS: [&str; 9] = [
     "warning",
     "denied",
     "not found",
+    "cannot find",
+    "assert",
+    "abort",
+    "[stderr]",
+    "timed out",
 ];
 /// Lines `outline` may keep before it gives up in favour of `head-tail`.
 const OUTLINE_MAX_LINES: usize = 60;
@@ -150,12 +155,22 @@ fn head_tail(lines: &[String]) -> Option<String> {
     keep[tail_start..].fill(true);
     let mut signals = 0;
     for (i, line) in lines.iter().enumerate().take(tail_start).skip(HEAD_LINES) {
-        if signals == MAX_SIGNAL_LINES {
+        if signals >= MAX_SIGNAL_LINES {
             break;
         }
         if is_signal(line) {
             keep[i] = true;
             signals += 1;
+            // Keep one trailing context line (e.g. a file:line pointer or assertion diff)
+            // when it isn't blank and we still have budget.
+            if signals < MAX_SIGNAL_LINES
+                && i + 1 < tail_start
+                && !lines[i + 1].trim().is_empty()
+                && !keep[i + 1]
+            {
+                keep[i + 1] = true;
+                signals += 1;
+            }
         }
     }
     assemble(lines, &keep)
@@ -296,11 +311,17 @@ mod tests {
     fn head_tail_keeps_errors_from_the_middle() {
         let mut lines: Vec<String> = (0..200).map(|i| format!("test case_{i} ... ok")).collect();
         lines[97] = "test case_97 ... FAILED: assertion failed at src/lib.rs:12".into();
+        lines[98] = "  left: 1, right: 2".into();
         let r = rendered(&lines.join("\n"));
         assert_eq!(r.strategy, "head-tail");
         assert!(r.body.starts_with("test case_0 ... ok\n"));
         assert!(r.body.contains("FAILED: assertion failed"));
+        assert!(
+            r.body.contains("left: 1, right: 2"),
+            "trailing error context kept"
+        );
         assert!(r.body.contains("[… 77 lines elided …]"), "{}", r.body);
+        assert!(r.body.contains("test case_180 ... ok"), "20-line tail kept");
         assert!(r.body.ends_with("test case_199 ... ok"));
     }
 
