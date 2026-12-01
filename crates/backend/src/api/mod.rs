@@ -12,6 +12,11 @@
 //! | POST   | /api/runs/{id}/cancel     | 202, 404, or 409 if already finished   |
 //! | GET    | /api/runs/{id}/events     | SSE `run_event` stream, then `end`     |
 //! | GET    | /api/usage?days           | `UsageSummary`                         |
+//! | GET    | /api/users                | `Vec<UserSummary>` (admin only)        |
+//! | POST   | /api/users                | create user → `UserSummary` (admin only) |
+//! | PATCH  | /api/users/{email}        | update name/role/disabled → `UserSummary` (admin only) |
+//! | POST   | /api/users/{email}/reset-password | 204; resets password & revokes tokens (admin only) |
+//! | POST   | /api/users/{email}/tokens/revoke | `RevokeTokensResponse` (admin only) |
 //! | POST   | /api/sessions             | open a CLI session → `CreateSessionResponse` |
 //! | POST   | /api/sessions/{id}/finish | close it → `FinishSessionResponse` (compression savings) |
 //! | POST   | /api/sessions/{id}/heartbeat | 204 while open; 409 once closed (e.g. abandoned) |
@@ -21,6 +26,8 @@
 //! | POST   | /api/sessions/{id}/memory/remember | store a fact the agent chose to keep (`RememberRequest`) |
 //! | POST   | /api/sessions/{id}/retrieve | `RetrieveRequest` → the full text of a shortened tool result |
 //! | GET    | /api/llm/status           | `LlmStatus` (provider key, upstream reachable) |
+//! | GET    | /api/auth/setup           | `AuthSetupStatus` (whether first-run admin init is open) |
+//! | POST   | /api/auth/setup           | initialize first admin account → `DashboardLoginResponse` + `x-csrf-token` |
 //! | POST   | /api/auth/login           | dashboard email+password login → `DashboardLoginResponse` + `x-csrf-token` |
 //! | POST   | /api/auth/logout          | flush `tower-sessions` CSRF state and revoke `vlr_` token |
 //! | GET    | /api/me                   | `Me` + `x-csrf-token`: who the token belongs to and their RBAC profile |
@@ -40,13 +47,14 @@ pub mod memory;
 pub mod runs;
 pub mod sessions;
 pub mod usage;
+pub mod users;
 
 use std::path::Path;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::middleware::{from_fn, from_fn_with_state};
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use tower_sessions::cookie::{SameSite, time::Duration as CookieDuration};
@@ -67,6 +75,10 @@ pub fn router(state: AppState, dashboard_dir: Option<&Path>) -> Router {
         .route("/runs/{id}/cancel", post(runs::cancel))
         .route("/runs/{id}/events", get(events::stream))
         .route("/usage", get(usage::get))
+        .route("/users", get(users::list).post(users::create))
+        .route("/users/{email}", patch(users::update))
+        .route("/users/{email}/reset-password", post(users::reset_password))
+        .route("/users/{email}/tokens/revoke", post(users::revoke_tokens))
         .route("/auth/logout", post(login::dashboard_logout))
         .layer(from_fn(auth::require_dashboard_session))
         .layer(from_fn_with_state(state.clone(), auth::require_token));
@@ -89,8 +101,13 @@ pub fn router(state: AppState, dashboard_dir: Option<&Path>) -> Router {
         .route("/me", get(login::me))
         .layer(from_fn_with_state(state.clone(), auth::require_token));
 
-    // Public dashboard login under `/api` so `trunk serve`'s `/api/` proxy forwards it.
-    let api_public = Router::new().route("/auth/login", post(login::dashboard_login));
+    // Public dashboard login/setup under `/api` so `trunk serve`'s `/api/` proxy forwards them.
+    let api_public = Router::new()
+        .route("/auth/login", post(login::dashboard_login))
+        .route(
+            "/auth/setup",
+            get(login::setup_status).post(login::setup_init_admin),
+        );
 
     // Authenticated by the handler (`x-api-key`, as Anthropic clients send it). Long
     // conversations and big tool results are far over axum's 2 MB default body limit.

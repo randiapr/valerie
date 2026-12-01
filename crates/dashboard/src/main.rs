@@ -17,7 +17,9 @@ use crate::features::auth::view::{LoginPage, RequirePermission};
 use crate::features::auth::viewmodel::AuthSession;
 use crate::features::run::view::RunPage;
 use crate::features::runs::view::RunsPage;
+use crate::features::setup::view::SetupPage;
 use crate::features::usage::view::UsagePage;
+use crate::features::users::view::UsersPage;
 
 fn main() {
     console_error_panic_hook::set_once();
@@ -37,6 +39,7 @@ fn App() -> impl IntoView {
                     <p class="text-base-content/60">"Page not found."</p>
                 </RequirePermission>
             }>
+                <Route path=path!("/setup") view=SetupPage />
                 <Route path=path!("/login") view=LoginPage />
                 <Route
                     path=path!("/")
@@ -59,6 +62,14 @@ fn App() -> impl IntoView {
                     view=|| view! {
                         <RequirePermission permission=Permission::UsageRead>
                             <UsagePage />
+                        </RequirePermission>
+                    }
+                />
+                <Route
+                    path=path!("/users")
+                    view=|| view! {
+                        <RequirePermission permission=Permission::UsersManage>
+                            <UsersPage />
                         </RequirePermission>
                     }
                 />

@@ -18,11 +18,12 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use serde::Deserialize;
 use tower_sessions::Session;
 use valerie_types::{
-    CliTokenRequest, CliTokenResponse, DashboardLoginRequest, DashboardLoginResponse, Me, Role,
+    AuthSetupStatus, CliTokenRequest, CliTokenResponse, DashboardLoginRequest,
+    DashboardLoginResponse, InitAdminRequest, Me, Role,
 };
 
 use super::auth::{bearer, csrf_header, save_session_csrf};
-use crate::auth::{DEFAULT_TOKEN_TTL, Principal, normalize_email, secret};
+use crate::auth::{AuthError, DEFAULT_TOKEN_TTL, Principal, normalize_email, secret};
 use crate::state::AppState;
 
 const MAX_STATE_LEN: usize = 128;
@@ -290,6 +291,144 @@ pub async fn revoke(State(state): State<AppState>, headers: HeaderMap) -> Status
     }
 }
 
+/// `GET /api/auth/setup`: whether first-run organization & administrator initialization is
+/// available, along with any already-configured organization metadata. Only open when neither
+/// `VALERIE_API_TOKEN` nor any built-in account exists yet.
+pub async fn setup_status(State(state): State<AppState>) -> Response {
+    let needs_setup = if state.api_token.is_some() {
+        false
+    } else {
+        match state.auth.has_users().await {
+            Ok(has) => !has,
+            Err(e) => {
+                tracing::error!(error = %e, "checking setup status failed");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": "auth error" })),
+                )
+                    .into_response();
+            }
+        }
+    };
+    let organization = match state.auth.organization().await {
+        Ok(org) => org,
+        Err(e) => {
+            tracing::error!(error = %e, "reading organization metadata failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "auth error" })),
+            )
+                .into_response();
+        }
+    };
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(AuthSetupStatus {
+            needs_setup,
+            organization,
+        }),
+    )
+        .into_response()
+}
+
+/// `POST /api/auth/setup`: initialize the organization and first administrator account when no
+/// accounts and no `VALERIE_API_TOKEN` exist yet, and immediately sign the new admin into a
+/// dashboard session.
+pub async fn setup_init_admin(
+    State(state): State<AppState>,
+    session: Session,
+    Json(req): Json<InitAdminRequest>,
+) -> Response {
+    if state.api_token.is_some() {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "initial admin setup is not available" })),
+        )
+            .into_response();
+    }
+    let (user, organization) = match state
+        .auth
+        .init_first_admin_and_org(
+            &req.organization_name,
+            req.organization_slug.as_deref(),
+            &req.email,
+            &req.name,
+            &req.password,
+        )
+        .await
+    {
+        Ok(pair) => pair,
+        Err(AuthError::Invalid(msg)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+        Err(AuthError::AlreadyInitialized | AuthError::AlreadyExists(_)) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({ "error": "initial admin setup is already complete" })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "initializing organization and first admin failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "setup failed" })),
+            )
+                .into_response();
+        }
+    };
+    tracing::info!(
+        email = %user.email,
+        organization = %organization.name,
+        slug = %organization.slug,
+        "initialized organization and first admin account"
+    );
+
+    let (token, expires_at) = match state
+        .auth
+        .issue_token(&user, "dashboard", DEFAULT_TOKEN_TTL)
+        .await
+    {
+        Ok(pair) => pair,
+        Err(e) => {
+            tracing::error!(error = %e, "issuing initial admin dashboard token failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "setup failed" })),
+            )
+                .into_response();
+        }
+    };
+
+    let profile = Principal::User(user).profile();
+    if let Err(e) = session.cycle_id().await {
+        tracing::error!(error = %e, "cycling session id failed");
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    let Ok(csrf_json) = save_session_csrf(&session, &profile).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    (
+        StatusCode::CREATED,
+        [
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            csrf_header(&csrf_json),
+        ],
+        Json(DashboardLoginResponse {
+            token,
+            profile,
+            expires_at,
+            organization: Some(organization),
+        }),
+    )
+        .into_response()
+}
+
 /// `POST /api/auth/login`: dashboard email + password login. Saves `x-csrf-token` (JSON user
 /// profile with permissions) in `tower-sessions` and returns it in the `x-csrf-token` header.
 pub async fn dashboard_login(
@@ -354,6 +493,10 @@ pub async fn dashboard_login(
     let Ok(csrf_json) = save_session_csrf(&session, &profile).await else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
+    let organization = state.auth.organization().await.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "reading organization metadata failed");
+        None
+    });
     (
         StatusCode::OK,
         [
@@ -364,6 +507,7 @@ pub async fn dashboard_login(
             token,
             profile,
             expires_at,
+            organization,
         }),
     )
         .into_response()
@@ -390,7 +534,15 @@ pub async fn dashboard_logout(
 /// `GET /api/me`. For authenticated principals (`Admin` or `User`), saves/refreshes
 /// `x-csrf-token` in `tower-sessions` and returns it as a response header. `Anonymous` (auth
 /// off) never establishes a dashboard session.
-pub async fn me(session: Session, axum::Extension(p): axum::Extension<Principal>) -> Response {
+pub async fn me(
+    State(state): State<AppState>,
+    session: Session,
+    axum::Extension(p): axum::Extension<Principal>,
+) -> Response {
+    let organization = state.auth.organization().await.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "reading organization metadata failed");
+        None
+    });
     if matches!(p, Principal::Anonymous) {
         let profile = p.profile();
         return (
@@ -402,6 +554,7 @@ pub async fn me(session: Session, axum::Extension(p): axum::Extension<Principal>
                 admin: false,
                 role: profile.role,
                 permissions: profile.permissions,
+                organization,
             }),
         )
             .into_response();
@@ -418,6 +571,7 @@ pub async fn me(session: Session, axum::Extension(p): axum::Extension<Principal>
             admin: u.role == Role::Admin,
             role: profile.role,
             permissions: profile.permissions,
+            organization,
         },
         Principal::Admin => Me {
             email: None,
@@ -425,6 +579,7 @@ pub async fn me(session: Session, axum::Extension(p): axum::Extension<Principal>
             admin: true,
             role: profile.role,
             permissions: profile.permissions,
+            organization,
         },
         Principal::Anonymous => unreachable!(),
     };

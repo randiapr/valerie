@@ -32,7 +32,9 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use valerie_storage::{CatalogConfig, ObjectError, ObjectStore};
-use valerie_types::{Permission, Role, UserProfile};
+use valerie_types::{
+    Organization, Permission, Role, UserProfile, UserSummary, slugify_organization,
+};
 
 pub use limiter::LoginLimiter;
 
@@ -40,6 +42,8 @@ pub use limiter::LoginLimiter;
 pub const AUTH_DIR: &str = "auth";
 
 const USERS_PREFIX: &str = "users/";
+const USERS_INIT_MARKER: &str = "users/.initialized";
+const ORG_KEY: &str = "organization.json";
 const CODE_TTL: Duration = Duration::from_secs(60);
 pub const DEFAULT_TOKEN_TTL: Duration = Duration::from_secs(90 * 24 * 3600);
 /// Maximum retries for a compare-and-swap update against S3/RustFS before giving up.
@@ -53,6 +57,10 @@ pub enum AuthError {
     Codec(#[from] serde_json::Error),
     #[error("concurrent update to {0}; retry exhausted")]
     Conflict(String),
+    #[error("{0} already has an account")]
+    AlreadyExists(String),
+    #[error("initial admin setup is already complete")]
+    AlreadyInitialized,
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error("password hashing failed: {0}")]
@@ -69,6 +77,26 @@ pub struct User {
     pub name: String,
     pub disabled: bool,
     pub role: Role,
+    pub created_at: Timestamp,
+}
+
+impl From<User> for UserSummary {
+    fn from(u: User) -> Self {
+        Self {
+            email: u.email,
+            name: u.name,
+            role: u.role,
+            disabled: u.disabled,
+            created_at: u.created_at,
+        }
+    }
+}
+
+/// Result of an idempotent [`AuthStore::init_admin`] call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InitAdminOutcome {
+    Created(User),
+    AlreadyExists(User),
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -132,6 +160,23 @@ impl Principal {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct OrgDoc {
+    name: String,
+    slug: String,
+    created_at: i64,
+}
+
+impl OrgDoc {
+    fn to_org(&self) -> Organization {
+        Organization {
+            name: self.name.clone(),
+            slug: self.slug.clone(),
+            created_at: ts(self.created_at),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct UserDoc {
     email: String,
     name: String,
@@ -154,6 +199,7 @@ impl UserDoc {
             name: self.name.clone(),
             disabled: self.disabled,
             role: self.role,
+            created_at: ts(self.created_at),
         }
     }
 }
@@ -274,6 +320,53 @@ pub fn check_password_strength(password: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Validates and normalizes an organization display name (1..=100 chars).
+pub fn normalize_org_name(name: &str) -> Result<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(AuthError::Invalid(
+            "an organization name is required".into(),
+        ));
+    }
+    if trimmed.chars().count() > 100 {
+        return Err(AuthError::Invalid(
+            "organization name must be at most 100 characters".into(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Validates an explicit organization slug, or derives one from `fallback_name` when omitted.
+pub fn normalize_org_slug(slug: Option<&str>, fallback_name: &str) -> Result<String> {
+    let explicit = slug.map(str::trim).filter(|s| !s.is_empty());
+    let candidate = match explicit {
+        Some(raw) => raw.to_ascii_lowercase(),
+        None => {
+            let derived = slugify_organization(fallback_name);
+            if derived.is_empty() {
+                "default".to_owned()
+            } else {
+                derived
+            }
+        }
+    };
+    let valid = (1..=64).contains(&candidate.len())
+        && !candidate.starts_with('-')
+        && !candidate.ends_with('-')
+        && !candidate.contains("--")
+        && candidate
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if valid {
+        Ok(candidate)
+    } else {
+        Err(AuthError::Invalid(
+            "organization slug must use lowercase letters, numbers, and single hyphens (1-64 chars)"
+                .into(),
+        ))
+    }
 }
 
 pub struct AuthStore {
@@ -499,11 +592,200 @@ impl AuthStore {
         };
         let key = user_key(&email);
         if !self.store.put_if_absent(&key, encode(&doc)?).await? {
-            return Err(AuthError::Invalid(format!(
-                "{email} already has an account"
-            )));
+            return Err(AuthError::AlreadyExists(email));
         }
         Ok(doc.to_user())
+    }
+
+    /// Ensures an administrator account exists for `email` (idempotent). If an account already
+    /// exists for `email`, leaves its password, role, name and status untouched and returns
+    /// [`InitAdminOutcome::AlreadyExists`].
+    pub async fn init_admin(
+        &self,
+        email: &str,
+        name: &str,
+        password: &str,
+    ) -> Result<InitAdminOutcome> {
+        let email = normalize_email(email)?;
+        let name = name.trim().to_owned();
+        if name.is_empty() {
+            return Err(AuthError::Invalid("a name is required".into()));
+        }
+        check_password_strength(password)?;
+        if let Some(existing) = self.get_user_doc(&email).await? {
+            return Ok(InitAdminOutcome::AlreadyExists(existing.to_user()));
+        }
+        match self
+            .add_user_with_role(&email, &name, password, Role::Admin)
+            .await
+        {
+            Ok(user) => {
+                let _ = self
+                    .store
+                    .put_if_absent(USERS_INIT_MARKER, b"{}".to_vec())
+                    .await;
+                Ok(InitAdminOutcome::Created(user))
+            }
+            Err(AuthError::AlreadyExists(_)) => {
+                let existing = self
+                    .get_user_doc(&email)
+                    .await?
+                    .ok_or_else(|| AuthError::Conflict(user_key(&email)))?;
+                Ok(InitAdminOutcome::AlreadyExists(existing.to_user()))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Reads organization metadata, if configured.
+    pub async fn organization(&self) -> Result<Option<Organization>> {
+        let Some(bytes) = self.store.get(ORG_KEY).await? else {
+            return Ok(None);
+        };
+        let doc: OrgDoc = decode(&bytes)?;
+        Ok(Some(doc.to_org()))
+    }
+
+    /// Initializes organization metadata if it does not already exist (idempotent). Returns the
+    /// stored organization and whether it was newly created.
+    pub async fn init_organization(
+        &self,
+        name: &str,
+        slug: Option<&str>,
+    ) -> Result<(Organization, bool)> {
+        let name = normalize_org_name(name)?;
+        let slug = normalize_org_slug(slug, &name)?;
+        if let Some(existing) = self.organization().await? {
+            return Ok((existing, false));
+        }
+        let doc = OrgDoc {
+            name,
+            slug,
+            created_at: now(),
+        };
+        if self.store.put_if_absent(ORG_KEY, encode(&doc)?).await? {
+            return Ok((doc.to_org(), true));
+        }
+        let existing = self
+            .organization()
+            .await?
+            .ok_or_else(|| AuthError::Conflict(ORG_KEY.to_owned()))?;
+        Ok((existing, false))
+    }
+
+    /// Atomically initializes the organization and creates the very first account as
+    /// [`Role::Admin`]. Refuses with [`AuthError::AlreadyInitialized`] once any account exists or
+    /// another concurrent setup claims initialization first.
+    pub async fn init_first_admin_and_org(
+        &self,
+        org_name: &str,
+        org_slug: Option<&str>,
+        email: &str,
+        name: &str,
+        password: &str,
+    ) -> Result<(User, Organization)> {
+        let org_name = normalize_org_name(org_name)?;
+        let org_slug = normalize_org_slug(org_slug, &org_name)?;
+        let email = normalize_email(email)?;
+        let name = name.trim().to_owned();
+        if name.is_empty() {
+            return Err(AuthError::Invalid("a name is required".into()));
+        }
+        check_password_strength(password)?;
+        if self.has_users().await? {
+            return Err(AuthError::AlreadyInitialized);
+        }
+        let password_hash = hash_password_async(password.to_owned()).await?;
+        let claimed = self
+            .store
+            .put_if_absent(USERS_INIT_MARKER, b"{}".to_vec())
+            .await?;
+        if !claimed || self.has_users().await? {
+            return Err(AuthError::AlreadyInitialized);
+        }
+        let ts_now = now();
+        let org_doc = OrgDoc {
+            name: org_name,
+            slug: org_slug,
+            created_at: ts_now,
+        };
+        let org = if self.store.put_if_absent(ORG_KEY, encode(&org_doc)?).await? {
+            org_doc.to_org()
+        } else {
+            self.organization()
+                .await?
+                .unwrap_or_else(|| org_doc.to_org())
+        };
+        let doc = UserDoc {
+            email: email.clone(),
+            name,
+            password_hash,
+            disabled: false,
+            created_at: ts_now,
+            role: Role::Admin,
+            token_generation: 0,
+        };
+        let key = user_key(&email);
+        if !self.store.put_if_absent(&key, encode(&doc)?).await? {
+            return Err(AuthError::AlreadyInitialized);
+        }
+        Ok((doc.to_user(), org))
+    }
+
+    /// Fetches a single user account by email.
+    pub async fn get_user(&self, email: &str) -> Result<Option<User>> {
+        let email = normalize_email(email)?;
+        Ok(self.get_user_doc(&email).await?.map(|d| d.to_user()))
+    }
+
+    /// Atomically updates an account's name, role and/or disabled state. Disabling also revokes
+    /// all of the user's tokens. Returns `Ok(None)` for an unknown email.
+    pub async fn update_user(
+        &self,
+        email: &str,
+        name: Option<&str>,
+        role: Option<Role>,
+        disabled: Option<bool>,
+    ) -> Result<Option<User>> {
+        let email = normalize_email(email)?;
+        let cleaned_name = match name {
+            Some(raw) => {
+                let trimmed = raw.trim().to_owned();
+                if trimmed.is_empty() {
+                    return Err(AuthError::Invalid("a name is required".into()));
+                }
+                Some(trimmed)
+            }
+            None => None,
+        };
+        let key = user_key(&email);
+        let updated = self
+            .cas_update::<UserDoc, _, _>(&key, |doc| {
+                let mut revoke_gen = None;
+                if let Some(ref n) = cleaned_name {
+                    doc.name = n.clone();
+                }
+                if let Some(r) = role {
+                    doc.role = r;
+                }
+                if let Some(d) = disabled {
+                    let newly_disabled = d && !doc.disabled;
+                    doc.disabled = d;
+                    if newly_disabled {
+                        doc.token_generation = doc.token_generation.saturating_add(1);
+                        revoke_gen = Some(doc.token_generation);
+                    }
+                }
+                CasAction::Write((doc.to_user(), revoke_gen))
+            })
+            .await?;
+        let Some((user, revoke_gen)) = updated else {
+            return Ok(None);
+        };
+        if let Some(new_gen) = revoke_gen {
+            self.mark_tokens_revoked(&email, new_gen).await?;
+        }
+        Ok(Some(user))
     }
 
     /// Updates an account's RBAC role. Returns false for an unknown email.
@@ -1039,6 +1321,7 @@ mod tests {
             name: "A".into(),
             disabled: false,
             role: Role::Lead,
+            created_at: Timestamp::UNIX_EPOCH,
         };
         let p = Principal::User(user);
         assert!(p.may_use(Some("a@example.com")));
@@ -1050,6 +1333,159 @@ mod tests {
         assert!(p.has_permission(Permission::RunsCancel));
         assert!(!p.has_permission(Permission::UsageRead));
         assert_eq!(p.profile().role, Role::Lead);
+    }
+
+    #[tokio::test]
+    async fn init_admin_is_idempotent_and_preserves_existing_account() {
+        let store = AuthStore::memory().await.unwrap();
+        let created = store
+            .init_admin(" Admin@Example.com ", "Initial Admin", PW)
+            .await
+            .unwrap();
+        let user = match created {
+            InitAdminOutcome::Created(u) => u,
+            other => panic!("expected Created, got {other:?}"),
+        };
+        assert_eq!(user.email, "admin@example.com");
+        assert_eq!(user.name, "Initial Admin");
+        assert_eq!(user.role, Role::Admin);
+
+        // Second call with a different password/name leaves the original account untouched.
+        let second = store
+            .init_admin("admin@example.com", "Other Name", "different long password")
+            .await
+            .unwrap();
+        assert_eq!(second, InitAdminOutcome::AlreadyExists(user.clone()));
+        assert_eq!(
+            store.check_password("admin@example.com", PW).await.unwrap(),
+            Some(user)
+        );
+        assert_eq!(
+            store
+                .check_password("admin@example.com", "different long password")
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn init_first_admin_and_org_succeeds_once_even_under_concurrency() {
+        let store = AuthStore::memory().await.unwrap();
+        // Validation errors (bad org or password) do not poison the setup marker.
+        assert!(matches!(
+            store
+                .init_first_admin_and_org("   ", None, "admin@example.com", "Admin", PW)
+                .await,
+            Err(AuthError::Invalid(_))
+        ));
+        assert!(matches!(
+            store
+                .init_first_admin_and_org(
+                    "Acme",
+                    Some("BAD--SLUG"),
+                    "admin@example.com",
+                    "Admin",
+                    PW,
+                )
+                .await,
+            Err(AuthError::Invalid(_))
+        ));
+        assert!(matches!(
+            store
+                .init_first_admin_and_org("Acme", None, "admin@example.com", "Admin", "short")
+                .await,
+            Err(AuthError::Invalid(_))
+        ));
+        assert!(!store.has_users().await.unwrap());
+        assert_eq!(store.organization().await.unwrap(), None);
+
+        let (a, b) = tokio::join!(
+            store.init_first_admin_and_org("Acme Corp", None, "a@example.com", "A", PW),
+            store.init_first_admin_and_org("Beta Labs", None, "b@example.com", "B", PW),
+        );
+        let winners: Vec<(User, Organization)> =
+            [a, b].into_iter().filter_map(Result::ok).collect();
+        assert_eq!(winners.len(), 1);
+        assert_eq!(winners[0].0.role, Role::Admin);
+        assert_eq!(
+            store.organization().await.unwrap(),
+            Some(winners[0].1.clone())
+        );
+        assert!(matches!(
+            store
+                .init_first_admin_and_org("Gamma", None, "c@example.com", "C", PW)
+                .await,
+            Err(AuthError::AlreadyInitialized)
+        ));
+    }
+
+    #[tokio::test]
+    async fn init_organization_is_idempotent_and_validates_slug() {
+        let store = AuthStore::memory().await.unwrap();
+        assert_eq!(store.organization().await.unwrap(), None);
+
+        let (org, created) = store
+            .init_organization("  Acme Corp  ", None)
+            .await
+            .unwrap();
+        assert!(created);
+        assert_eq!(org.name, "Acme Corp");
+        assert_eq!(org.slug, "acme-corp");
+
+        let (again, created_again) = store
+            .init_organization("Different Name", Some("different"))
+            .await
+            .unwrap();
+        assert!(!created_again);
+        assert_eq!(again, org);
+    }
+
+    #[tokio::test]
+    async fn update_user_updates_fields_and_revokes_tokens_on_disable() {
+        let (store, alice) = store_with_alice().await;
+        let (token, _) = store
+            .issue_token(&alice, "cli", DEFAULT_TOKEN_TTL)
+            .await
+            .unwrap();
+        assert!(store.user_for_token(&token).await.unwrap().is_some());
+
+        let updated = store
+            .update_user(
+                "alice@example.com",
+                Some("Alice Smith"),
+                Some(Role::Head),
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.name, "Alice Smith");
+        assert_eq!(updated.role, Role::Head);
+        assert!(!updated.disabled);
+        assert!(store.user_for_token(&token).await.unwrap().is_some());
+
+        let disabled = store
+            .update_user("alice@example.com", None, None, Some(true))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(disabled.disabled);
+        assert!(store.user_for_token(&token).await.unwrap().is_none());
+
+        assert!(
+            store
+                .update_user("alice@example.com", Some("   "), None, None)
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .update_user("missing@example.com", Some("Nobody"), None, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]

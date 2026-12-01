@@ -6,9 +6,10 @@
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use valerie_types::{Permission, RunSummary, UserProfile};
+use valerie_types::{AuthSetupStatus, Organization, Permission, RunSummary, UserProfile};
 
 use super::model::{self, AuthResult};
+use crate::features::setup::model as setup_model;
 use crate::model::error::ApiError;
 use crate::model::storage;
 
@@ -23,6 +24,8 @@ pub enum AuthState {
 #[derive(Clone, Copy)]
 pub struct AuthSession {
     state: RwSignal<AuthState>,
+    needs_setup: RwSignal<bool>,
+    organization: RwSignal<Option<Organization>>,
     revision: RwSignal<u64>,
 }
 
@@ -30,14 +33,23 @@ impl AuthSession {
     pub fn new() -> Self {
         Self {
             state: RwSignal::new(AuthState::Loading),
+            needs_setup: RwSignal::new(false),
+            organization: RwSignal::new(None),
             revision: RwSignal::new(0),
         }
     }
 
     #[cfg(test)]
     pub fn new_with_state(state: AuthState) -> Self {
+        Self::new_with_setup(state, false)
+    }
+
+    #[cfg(test)]
+    pub fn new_with_setup(state: AuthState, needs_setup: bool) -> Self {
         Self {
             state: RwSignal::new(state),
+            needs_setup: RwSignal::new(needs_setup),
+            organization: RwSignal::new(None),
             revision: RwSignal::new(0),
         }
     }
@@ -46,19 +58,56 @@ impl AuthSession {
         self.state.read_only()
     }
 
+    pub fn needs_setup(&self) -> ReadSignal<bool> {
+        self.needs_setup.read_only()
+    }
+
+    pub fn organization(&self) -> ReadSignal<Option<Organization>> {
+        self.organization.read_only()
+    }
+
     pub fn revision(&self) -> ReadSignal<u64> {
         self.revision.read_only()
     }
 
-    pub fn bootstrap(&self) {
-        if storage::load_token().trim().is_empty() {
-            storage::clear_session();
-            self.state.set(AuthState::Unauthenticated);
+    pub fn mark_setup_complete(&self) {
+        if self.needs_setup.is_disposed() {
             return;
         }
+        self.needs_setup.set(false);
+    }
+
+    pub fn apply_setup_status(&self, status: AuthSetupStatus) {
+        if self.state.is_disposed() {
+            return;
+        }
+        self.needs_setup.set(status.needs_setup);
+        if status.organization.is_some() {
+            self.organization.set(status.organization);
+        }
+    }
+
+    pub fn bootstrap(&self) {
         let session = *self;
+        if storage::load_token().trim().is_empty() {
+            storage::clear_session();
+            spawn_local(async move {
+                if let Ok(status) = setup_model::fetch_setup_status().await {
+                    session.apply_setup_status(status);
+                }
+                if !session.state.is_disposed() {
+                    session.state.set(AuthState::Unauthenticated);
+                }
+            });
+            return;
+        }
         spawn_local(async move {
             let res = model::verify_session().await;
+            if res.is_err()
+                && let Ok(status) = setup_model::fetch_setup_status().await
+            {
+                session.apply_setup_status(status);
+            }
             session.apply_bootstrap_result(res);
         });
     }
@@ -70,6 +119,10 @@ impl AuthSession {
         match result {
             Ok(auth) => {
                 storage::save_csrf_token(&auth.csrf_raw);
+                self.needs_setup.set(false);
+                if auth.organization.is_some() {
+                    self.organization.set(auth.organization);
+                }
                 self.state.set(AuthState::Authenticated {
                     profile: auth.profile,
                 });
@@ -88,10 +141,25 @@ impl AuthSession {
         }
         storage::save_token(&auth.token);
         storage::save_csrf_token(&auth.csrf_raw);
+        self.needs_setup.set(false);
+        if auth.organization.is_some() {
+            self.organization.set(auth.organization);
+        }
         self.state.set(AuthState::Authenticated {
             profile: auth.profile,
         });
         self.bump_revision();
+    }
+
+    /// Updates the stored `x-csrf-token` and in-memory profile after a self-profile edit.
+    pub fn update_profile_csrf(&self, csrf_raw: &str) {
+        if self.state.is_disposed() {
+            return;
+        }
+        if let Ok(profile) = UserProfile::from_header_json(csrf_raw) {
+            storage::save_csrf_token(csrf_raw);
+            self.state.set(AuthState::Authenticated { profile });
+        }
     }
 
     pub fn handle_unauthorized(&self) {
@@ -160,7 +228,7 @@ pub enum LoginMode {
     ApiToken,
 }
 
-/// ViewModel for `/login` supporting both email+password and API token authentication.
+/// ViewModel for `/login` supporting email+password and API token sign-in.
 #[derive(Clone, Copy)]
 pub struct LoginViewModel {
     mode: RwSignal<LoginMode>,
@@ -339,18 +407,40 @@ pub fn build_nav_items(profile: &UserProfile, current_path: &str) -> Vec<NavItem
             active,
         });
     }
+    if profile.has_permission(Permission::UsersManage) {
+        let active = current_path == "/users" || current_path.starts_with("/users/");
+        items.push(NavItem {
+            href: "/users",
+            label: "Users",
+            active,
+        });
+    }
     items
 }
 
-/// ViewModel for the responsive [`super::view::AppShell`] sidebar.
+/// ViewModel for the responsive, collapsible [`super::view::AppShell`] sidebar.
 #[derive(Clone, Copy)]
 pub struct SidebarViewModel {
     auth: AuthSession,
+    collapsed: RwSignal<bool>,
 }
 
 impl SidebarViewModel {
     pub fn new(auth: AuthSession) -> Self {
-        Self { auth }
+        Self {
+            auth,
+            collapsed: RwSignal::new(storage::load_sidebar_collapsed()),
+        }
+    }
+
+    pub fn collapsed(&self) -> ReadSignal<bool> {
+        self.collapsed.read_only()
+    }
+
+    pub fn toggle_collapsed(&self) {
+        let next = !self.collapsed.get_untracked();
+        self.collapsed.set(next);
+        storage::save_sidebar_collapsed(next);
     }
 
     pub fn nav_items(&self, current_path: &str) -> Vec<NavItem> {
@@ -413,7 +503,11 @@ mod tests {
         assert_eq!(h_items[1].href, "/usage");
         assert!(h_items[1].active);
 
-        assert_eq!(build_nav_items(&admin, "/").len(), 2);
+        let a_items = build_nav_items(&admin, "/users");
+        assert_eq!(a_items.len(), 3);
+        assert_eq!(a_items[2].href, "/users");
+        assert_eq!(a_items[2].label, "Users");
+        assert!(a_items[2].active);
     }
 
     #[test]
@@ -481,11 +575,25 @@ mod tests {
 
             let profile =
                 UserProfile::for_role(Some("h@x.com".into()), Some("Head".into()), Role::Head);
+            let org = Organization {
+                name: "Acme Corp".into(),
+                slug: "acme-corp".into(),
+                created_at: jiff::Timestamp::UNIX_EPOCH,
+            };
+            session.apply_setup_status(AuthSetupStatus {
+                needs_setup: true,
+                organization: None,
+            });
+            assert!(session.needs_setup().get_untracked());
+
             session.complete_sign_in(AuthResult {
                 token: "vlr_tok".into(),
                 csrf_raw: profile.to_header_json(),
                 profile: profile.clone(),
+                organization: Some(org.clone()),
             });
+            assert!(!session.needs_setup().get_untracked());
+            assert_eq!(session.organization().get_untracked(), Some(org));
             assert_eq!(session.revision().get_untracked(), 1);
             assert!(session.has_permission(Permission::UsageRead));
             assert!(!session.has_permission(Permission::UsersManage));
@@ -494,6 +602,26 @@ mod tests {
             assert_eq!(session.state().get_untracked(), AuthState::Unauthenticated);
             assert_eq!(session.revision().get_untracked(), 2);
             assert!(!session.has_permission(Permission::RunsRead));
+        });
+    }
+
+    #[test]
+    fn sidebar_viewmodel_toggles_and_persists_collapsed_state() {
+        let owner = Owner::new();
+        owner.with(|| {
+            storage::save_sidebar_collapsed(false);
+            let session = AuthSession::new_with_state(AuthState::Unauthenticated);
+            let vm = SidebarViewModel::new(session);
+            assert!(!vm.collapsed().get_untracked());
+
+            vm.toggle_collapsed();
+            assert!(vm.collapsed().get_untracked());
+            assert!(storage::load_sidebar_collapsed());
+
+            let reopened = SidebarViewModel::new(session);
+            assert!(reopened.collapsed().get_untracked());
+            reopened.toggle_collapsed();
+            assert!(!reopened.collapsed().get_untracked());
         });
     }
 }

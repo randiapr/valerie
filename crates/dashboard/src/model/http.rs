@@ -92,6 +92,10 @@ pub async fn get_json<T: DeserializeOwned>(path: &str) -> Result<T, ApiError> {
     Ok(send_json(builder, None, false).await?.body)
 }
 
+pub async fn get_json_public<T: DeserializeOwned>(path: &str) -> Result<T, ApiError> {
+    Ok(send_json(Request::get(path), None, false).await?.body)
+}
+
 pub async fn get_json_with_csrf<T: DeserializeOwned>(
     path: &str,
     explicit_token: Option<&str>,
@@ -117,6 +121,37 @@ pub async fn post_json<B: Serialize, T: DeserializeOwned>(
     let token = storage::load_token();
     let builder = attach_headers(Request::post(path), Some(&token), true);
     Ok(send_json(builder, Some(body), false).await?.body)
+}
+
+pub async fn patch_json_with_csrf<B: Serialize, T: DeserializeOwned>(
+    path: &str,
+    payload: &B,
+) -> Result<HttpResponse<T>, ApiError> {
+    let body = serde_json::to_string(payload).map_err(|e| ApiError::Decode(e.to_string()))?;
+    let token = storage::load_token();
+    let builder = attach_headers(Request::patch(path), Some(&token), true);
+    send_json(builder, Some(body), false).await
+}
+
+pub async fn post_json_empty<B: Serialize>(path: &str, payload: &B) -> Result<(), ApiError> {
+    let body = serde_json::to_string(payload).map_err(|e| ApiError::Decode(e.to_string()))?;
+    let token = storage::load_token();
+    let req = attach_headers(Request::post(path), Some(&token), true)
+        .header("Content-Type", "application/json")
+        .body(body)
+        .map_err(|e| ApiError::Network(e.to_string()))?;
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| ApiError::Network(e.to_string()))?;
+    finish_response(resp, false).await?;
+    Ok(())
+}
+
+pub async fn post_empty_json<T: DeserializeOwned>(path: &str) -> Result<T, ApiError> {
+    let token = storage::load_token();
+    let builder = attach_headers(Request::post(path), Some(&token), true);
+    Ok(send_json(builder, None, false).await?.body)
 }
 
 pub async fn post_json_public_with_csrf<B: Serialize, T: DeserializeOwned>(

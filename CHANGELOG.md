@@ -10,6 +10,39 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and valerie adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (pre-1.0: MINOR bumps may include breaking changes).
 
+## [0.5.0] - 2026-12-01
+
+### Added
+
+- `valerie-types`: `Role::ALL`, `Organization` + `slugify_organization`, first-run setup DTOs
+  (`AuthSetupStatus`, `InitAdminRequest`), backwards-compatible `organization` field on
+  `DashboardLoginResponse` and `Me`, and user management DTOs (`UserSummary`, `CreateUserRequest`,
+  `UpdateUserRequest`, `ResetUserPasswordRequest`, `RevokeTokensResponse`).
+- `valerie-backend`:
+  - Organization metadata persistence (`<warehouse>/auth/organization.json`) and idempotent startup
+    bootstrapping via `VALERIE_ORG_NAME`/`VALERIE_ORG_SLUG` and
+    `VALERIE_ADMIN_EMAIL`/`VALERIE_ADMIN_PASSWORD`/`VALERIE_ADMIN_NAME` (wired into `.env.example`
+    and `deploy/docker-compose.yml`), plus `valerie-backend users init-admin` (with optional
+    `--org-name`/`--org-slug`).
+  - First-run organization & admin setup endpoints (`GET/POST /api/auth/setup`) when no
+    `VALERIE_API_TOKEN` and no accounts exist yet, protected by an atomic S3/memory initialization
+    sentinel and turning authentication on immediately.
+  - Admin-only (`users:manage`) dashboard user management API: `GET/POST /api/users`,
+    `PATCH /api/users/{email}` (with self-disable/self-demote guards, last-active-admin
+    protection, and `x-csrf-token` session refresh on self-edit),
+    `POST /api/users/{email}/reset-password`, and `POST /api/users/{email}/tokens/revoke`.
+- `valerie-dashboard`:
+  - Dedicated `/setup` page (`src/features/setup/` MVVM module) with a two-step daisyUI 5 wizard
+    for configuring the organization (name + auto-derived/editable slug) and creating the initial
+    administrator account, plus automatic `/setup` ↔ `/login` routing and organization branding in
+    the sidebar and login header.
+  - Brand logo (`assets/logo.png`) and favicon (`assets/favicon.png`, `assets/favicon.ico`) across
+    the collapsible desktop sidebar rail, mobile header, `/login`, and `/setup` pages, with
+    persisted sidebar collapse preference and icon tooltips.
+  - RBAC-gated **Users** sidebar menu item and `/users` management screen (`src/features/users/`
+    MVVM module) with account stats, live filtering, add/edit/reset-password dialogs, token
+    revocation, and enable/disable controls.
+
 ## [0.4.0] - 2026-12-01
 
 ### Added

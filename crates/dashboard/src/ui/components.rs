@@ -7,6 +7,30 @@ use leptos::prelude::*;
 use leptos_router::components::A;
 use valerie_types::{Permission, Role, RunStatus};
 
+/// Valerie brand mark (transparent PNG extracted from `valerie_logo_full.jpeg`), optionally
+/// paired with the theme-aware `valerie` wordmark.
+#[component]
+pub fn BrandLogo(
+    #[prop(default = true)] show_wordmark: bool,
+    #[prop(default = "size-7")] icon_class: &'static str,
+    #[prop(default = "text-lg")] text_class: &'static str,
+) -> impl IntoView {
+    view! {
+        <span class="inline-flex items-center gap-2 shrink-0 select-none">
+            <img
+                src="/assets/logo.png"
+                alt="Valerie"
+                class=format!("{icon_class} object-contain shrink-0")
+            />
+            {show_wordmark.then(|| view! {
+                <span class=format!("{text_class} font-semibold tracking-tight lowercase")>
+                    "valerie"
+                </span>
+            })}
+        </span>
+    }
+}
+
 /// Status badge. `live` adds a loading indicator to `running` (for current status, not history).
 #[component]
 pub fn StatusBadge(status: RunStatus, #[prop(default = false)] live: bool) -> impl IntoView {

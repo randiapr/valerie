@@ -480,6 +480,9 @@ pub enum Role {
 }
 
 impl Role {
+    /// All RBAC roles ordered from lowest to highest privilege.
+    pub const ALL: [Self; 4] = [Self::Member, Self::Lead, Self::Head, Self::Admin];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Member => "member",
@@ -660,11 +663,106 @@ pub struct DashboardLoginRequest {
     pub password: String,
 }
 
+/// Organization metadata configured during initial setup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Organization {
+    pub name: String,
+    pub slug: String,
+    pub created_at: Timestamp,
+}
+
+/// Derives a URL-safe lowercase slug from an organization display name.
+pub fn slugify_organization(name: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in name.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !slug.is_empty() && !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+        if slug.len() >= 64 {
+            break;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    slug
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DashboardLoginResponse {
     pub token: String,
     pub profile: UserProfile,
     pub expires_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization: Option<Organization>,
+}
+
+/// `GET /api/auth/setup`: whether first-run organization & administrator setup is available.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthSetupStatus {
+    pub needs_setup: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization: Option<Organization>,
+}
+
+/// `POST /api/auth/setup`: initialize the organization and first administrator account when the
+/// backend has no accounts and no `VALERIE_API_TOKEN`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InitAdminRequest {
+    pub organization_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization_slug: Option<String>,
+    pub email: String,
+    pub name: String,
+    pub password: String,
+}
+
+/// One built-in account returned by the user management API (`/api/users`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserSummary {
+    pub email: String,
+    pub name: String,
+    pub role: Role,
+    pub disabled: bool,
+    pub created_at: Timestamp,
+}
+
+/// `POST /api/users`: create a new built-in account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateUserRequest {
+    pub email: String,
+    pub name: String,
+    pub password: String,
+    #[serde(default)]
+    pub role: Role,
+}
+
+/// `PATCH /api/users/{email}`: update an account's name, role, and/or disabled state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateUserRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<Role>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled: Option<bool>,
+}
+
+/// `POST /api/users/{email}/reset-password`: replace a user's password and revoke all tokens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResetUserPasswordRequest {
+    pub password: String,
+}
+
+/// `POST /api/users/{email}/tokens/revoke`: number of active tokens revoked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokeTokensResponse {
+    pub revoked: u64,
 }
 
 /// `GET /api/me`.
@@ -680,6 +778,8 @@ pub struct Me {
     pub role: Role,
     #[serde(default)]
     pub permissions: Vec<Permission>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization: Option<Organization>,
 }
 
 impl Me {
@@ -975,5 +1075,48 @@ mod tests {
         let profile = me.to_profile();
         assert_eq!(profile.role, Role::Member);
         assert_eq!(profile.permissions, Role::Member.permissions());
+    }
+
+    #[test]
+    fn user_management_and_setup_dtos_round_trip() {
+        assert_eq!(slugify_organization("  Acme Corp, Inc.! "), "acme-corp-inc");
+        assert_eq!(
+            slugify_organization("Valerie  Labs 2026"),
+            "valerie-labs-2026"
+        );
+        assert_eq!(slugify_organization("---"), "");
+
+        let org = Organization {
+            name: "Acme Corp".into(),
+            slug: "acme-corp".into(),
+            created_at: Timestamp::UNIX_EPOCH,
+        };
+        let setup = AuthSetupStatus {
+            needs_setup: false,
+            organization: Some(org),
+        };
+        assert_eq!(
+            serde_json::from_str::<AuthSetupStatus>(&serde_json::to_string(&setup).unwrap())
+                .unwrap(),
+            setup
+        );
+
+        let create: CreateUserRequest = serde_json::from_str(
+            r#"{"email":"a@example.com","name":"Alice","password":"very long password"}"#,
+        )
+        .unwrap();
+        assert_eq!(create.role, Role::Member);
+
+        let update = UpdateUserRequest {
+            name: Some("Alice B".into()),
+            role: Some(Role::Lead),
+            disabled: None,
+        };
+        let encoded = serde_json::to_string(&update).unwrap();
+        assert!(!encoded.contains("disabled"));
+        assert_eq!(
+            serde_json::from_str::<UpdateUserRequest>(&encoded).unwrap(),
+            update
+        );
     }
 }

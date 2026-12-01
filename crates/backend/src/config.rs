@@ -15,6 +15,82 @@ use crate::storage::StorageConfig;
 
 /// Env var with the bearer token API clients must send. Unset = auth disabled (dev only).
 pub const ENV_API_TOKEN: &str = "VALERIE_API_TOKEN";
+/// Env vars for bootstrapping an initial administrator account on startup (idempotent).
+pub const ENV_ADMIN_EMAIL: &str = "VALERIE_ADMIN_EMAIL";
+pub const ENV_ADMIN_PASSWORD: &str = "VALERIE_ADMIN_PASSWORD";
+pub const ENV_ADMIN_NAME: &str = "VALERIE_ADMIN_NAME";
+pub const DEFAULT_ADMIN_NAME: &str = "Admin";
+/// Env vars for bootstrapping organization metadata on startup (idempotent).
+pub const ENV_ORG_NAME: &str = "VALERIE_ORG_NAME";
+pub const ENV_ORG_SLUG: &str = "VALERIE_ORG_SLUG";
+
+/// Optional startup bootstrap for organization metadata, read from environment variables.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitOrgEnv {
+    pub name: String,
+    pub slug: Option<String>,
+}
+
+impl InitOrgEnv {
+    pub fn from_env() -> Option<Self> {
+        Self::from_values(
+            std::env::var(ENV_ORG_NAME).ok(),
+            std::env::var(ENV_ORG_SLUG).ok(),
+        )
+    }
+
+    pub fn from_values(name: Option<String>, slug: Option<String>) -> Option<Self> {
+        let name = name
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())?;
+        let slug = slug.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        Some(Self { name, slug })
+    }
+}
+
+/// Optional startup bootstrap for an initial admin account, read from environment variables.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitAdminEnv {
+    pub email: String,
+    pub name: String,
+    pub password: String,
+}
+
+impl InitAdminEnv {
+    pub fn from_env() -> anyhow::Result<Option<Self>> {
+        Self::from_values(
+            std::env::var(ENV_ADMIN_EMAIL).ok(),
+            std::env::var(ENV_ADMIN_NAME).ok(),
+            std::env::var(ENV_ADMIN_PASSWORD).ok(),
+        )
+    }
+
+    pub fn from_values(
+        email: Option<String>,
+        name: Option<String>,
+        password: Option<String>,
+    ) -> anyhow::Result<Option<Self>> {
+        let email = email.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        let password = password.filter(|s| !s.is_empty());
+        match (email, password) {
+            (None, None) => Ok(None),
+            (Some(_), None) | (None, Some(_)) => anyhow::bail!(
+                "both {ENV_ADMIN_EMAIL} and {ENV_ADMIN_PASSWORD} must be set to initialize the admin account"
+            ),
+            (Some(email), Some(password)) => {
+                let name = name
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| DEFAULT_ADMIN_NAME.to_owned());
+                Ok(Some(Self {
+                    email,
+                    name,
+                    password,
+                }))
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -257,5 +333,51 @@ mod tests {
         assert!(cfg.compression.enabled);
         assert!(cfg.warnings().is_empty());
         assert_eq!(cfg.storage.flush_rows, 5_000);
+    }
+
+    #[test]
+    fn init_admin_env_parsing() {
+        assert_eq!(InitAdminEnv::from_values(None, None, None).unwrap(), None);
+        assert_eq!(
+            InitAdminEnv::from_values(Some("  ".into()), None, Some(String::new())).unwrap(),
+            None
+        );
+        assert!(InitAdminEnv::from_values(Some("admin@example.com".into()), None, None).is_err());
+        assert!(
+            InitAdminEnv::from_values(None, None, Some("long enough password".into())).is_err()
+        );
+
+        let default_name = InitAdminEnv::from_values(
+            Some(" admin@example.com ".into()),
+            None,
+            Some("long enough password".into()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(default_name.email, "admin@example.com");
+        assert_eq!(default_name.name, DEFAULT_ADMIN_NAME);
+        assert_eq!(default_name.password, "long enough password");
+
+        let custom = InitAdminEnv::from_values(
+            Some("root@example.com".into()),
+            Some(" Root User ".into()),
+            Some("long enough password".into()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(custom.name, "Root User");
+
+        assert_eq!(InitOrgEnv::from_values(None, None), None);
+        assert_eq!(
+            InitOrgEnv::from_values(Some("  ".into()), Some("ignored".into())),
+            None
+        );
+        assert_eq!(
+            InitOrgEnv::from_values(Some(" Acme Corp ".into()), Some(" acme ".into())),
+            Some(InitOrgEnv {
+                name: "Acme Corp".into(),
+                slug: Some("acme".into()),
+            })
+        );
     }
 }
