@@ -105,6 +105,7 @@ mod tests {
                     {"type": "tool_result", "tool_use_id": "t1", "content": [
                         {"type": "text", "text": "one"},
                         {"type": "image", "source": {"data": "…"}},
+                        {"type": "document", "source": {"media_type": "application/pdf", "data": "…"}},
                         {"type": "text", "text": "two"}
                     ], "cache_control": {"type": "ephemeral"}},
                     {"type": "tool_result", "tool_use_id": "t2", "content": [{"type": "text", "text": "file"}]},

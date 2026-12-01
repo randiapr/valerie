@@ -10,6 +10,44 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and valerie adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (pre-1.0: MINOR bumps may include breaking changes).
 
+## [0.4.0] - 2026-12-01
+
+### Added
+
+- `valerie-core`: `RecallOptions` and `Rtk::recall_with`, plus optional `full`, `from`, `lines`,
+  and `grep` parameters on the `recall` tool matching `rtk recall` in `rtk` v1.3.0 (passing `--`
+  before the hash and preserving truncation/empty-match notes).
+
+### Changed
+
+- Bumped the pinned Apache-2.0 `rtk` edition (`--no-default-features`) for server-side runs in
+  `justfile`, `crates/backend/Dockerfile`, `NOTICE`, and `README.md` from `v1.2.1` to `v1.3.0`
+  (adding infrastructure filters for Terraform, OpenTofu, Nix, and Ansible plus upstream git,
+  cargo, gain, and permission fixes).
+- `valerie-compression`:
+  - Preserved leading `ShellHeader` prefixes (`exit_code: …\n---\n`) during classification and
+    rendering and classified pretty-printed JSON as `Shape::Json` so JSON outputs from `shell`
+    render as structured JSON skeletons instead of bare bracket outlines or char windows.
+  - Expanded `head-tail` error retention (20-line tail, `[stderr]`/`timed out`/`assert`/`abort`/
+    `cannot find` signals, and 1 trailing context line after middle signal matches).
+  - Sharpened multi-word `retrieve` narrowing to match lines containing all query terms first
+    before falling back to any-term matching.
+- `valerie-types`: updated doc comments on `FinishSessionResponse::rtk` and
+  `LlmStatus::compressed` to describe the built-in gateway compression engine.
+
+### Fixed
+
+- `valerie-compression`:
+  - Kept the last non-blank visible redraw in `normalize::clean` so trailing `\r` or clear-line
+    escape sequences (`\r\x1b[K`) no longer wipe completed progress lines.
+  - Deduplicated identical `BlockId`s within a single `Compressor::rewrite` call so duplicate
+    tool outputs in one request store once and never create duplicate `compressed_blocks` rows.
+- `valerie-core`: passed `--` to `rtk rewrite` and scrubbed `RTK_REWRITE_HOST` (matching `rtk`
+  v1.3.0's delegate contract) so commands starting with `-` (such as `--help`) are not parsed as
+  `rtk rewrite` flags and treated as rewrites.
+- `valerie-core`: resolved `rtk` on `PATH` using `std::env::consts::EXE_SUFFIX` so binary
+  detection works on Windows as well as Unix.
+
 ## [0.3.1] - 2026-12-01
 
 ### Changed

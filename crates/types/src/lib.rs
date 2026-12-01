@@ -435,7 +435,7 @@ pub struct FinishSessionRequest {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FinishSessionResponse {
-    /// What rtk-proxy saved on this session's model calls, when it is in the path.
+    /// What the gateway's compression engine saved on this session's model calls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rtk: Option<RtkSavings>,
 }
@@ -709,8 +709,7 @@ pub struct LlmStatus {
     pub upstream: String,
     /// The upstream answered its health check.
     pub upstream_ok: bool,
-    /// The upstream is rtk-proxy, so Anthropic traffic is compressed (Gemini traffic goes to
-    /// Google directly).
+    /// Whether the gateway compresses tool output in model calls (Anthropic and Gemini).
     pub compressed: bool,
 }
 

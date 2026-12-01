@@ -47,6 +47,19 @@ impl Rewrite {
     }
 }
 
+/// Narrowing options passed to `rtk recall`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RecallOptions<'a> {
+    /// Return the complete stored output instead of starting after the shown lines.
+    pub full: bool,
+    /// Start from this 1-based line (mutually exclusive with `lines`).
+    pub from: Option<usize>,
+    /// Return only the first N lines (mutually exclusive with `from`).
+    pub lines: Option<usize>,
+    /// Keep only lines matching this regex (rtk falls back to literal match on invalid regex).
+    pub grep: Option<&'a str>,
+}
+
 /// Located rtk binary (or `None` when rtk isn't installed, in which case tools fall back to
 /// running commands unfiltered).
 #[derive(Debug, Clone, Default)]
@@ -85,7 +98,7 @@ impl Rtk {
         Some(cmd)
     }
 
-    /// `rtk --version`, e.g. `rtk 1.2.1`.
+    /// `rtk --version`, e.g. `rtk 1.3.0`.
     pub async fn version(&self) -> Option<String> {
         let mut cmd = self.command(Path::new("."))?;
         cmd.arg("--version");
@@ -103,7 +116,11 @@ impl Rtk {
         let Some(mut cmd) = self.command(cwd) else {
             return Rewrite::Unchanged;
         };
-        cmd.arg("rewrite").arg(command);
+        // Scrub RTK_REWRITE_HOST so an inherited value cannot relax rtk's approval gate,
+        // and pass `--` so commands starting with `-` (e.g. `--help`) are not parsed as flags.
+        cmd.env_remove("RTK_REWRITE_HOST")
+            .args(["rewrite", "--"])
+            .arg(command);
         match tokio::time::timeout(RTK_CALL_TIMEOUT, cmd.output()).await {
             Ok(Ok(out)) => Rewrite::from_exit(
                 out.status.code(),
@@ -124,16 +141,38 @@ impl Rtk {
 
     /// `rtk recall <hash>`: output rtk elided from an earlier command.
     pub async fn recall(&self, hash: &str, cwd: &Path) -> Result<String, String> {
+        self.recall_with(hash, RecallOptions::default(), cwd).await
+    }
+
+    /// `rtk recall [flags] -- <hash>`: output rtk elided, narrowed by `opts`.
+    pub async fn recall_with(
+        &self,
+        hash: &str,
+        opts: RecallOptions<'_>,
+        cwd: &Path,
+    ) -> Result<String, String> {
         let mut cmd = self
             .command(cwd)
             .ok_or_else(|| "rtk is not installed".to_owned())?;
-        cmd.arg("recall").arg(hash);
+        cmd.arg("recall").args(recall_args(hash, opts));
         let out = tokio::time::timeout(RTK_CALL_TIMEOUT, cmd.output())
             .await
             .map_err(|_| "rtk recall timed out".to_owned())?
             .map_err(|e| format!("rtk recall failed: {e}"))?;
         if out.status.success() {
-            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+            let mut body = String::from_utf8_lossy(&out.stdout).into_owned();
+            let note = String::from_utf8_lossy(&out.stderr);
+            let note = note.trim();
+            if body.is_empty() && opts.grep.is_some() {
+                body = "(no lines matched)".to_owned();
+            }
+            if !note.is_empty() {
+                if !body.is_empty() && !body.ends_with('\n') {
+                    body.push('\n');
+                }
+                body.push_str(note);
+            }
+            Ok(body)
         } else {
             Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
         }
@@ -181,10 +220,36 @@ fn parse_gain(json: &[u8]) -> Option<RtkSavings> {
     })
 }
 
+fn recall_args(hash: &str, opts: RecallOptions<'_>) -> Vec<String> {
+    let mut args = Vec::new();
+    if opts.full {
+        args.push("--full".to_owned());
+    } else if let Some(from) = opts.from {
+        args.push("--from".to_owned());
+        args.push(from.to_string());
+    } else if let Some(lines) = opts.lines {
+        args.push("--lines".to_owned());
+        args.push(lines.to_string());
+    }
+    if let Some(grep) = opts.grep.filter(|g| !g.is_empty()) {
+        args.push("--grep".to_owned());
+        args.push(grep.to_owned());
+    }
+    args.push("--".to_owned());
+    args.push(hash.to_owned());
+    args
+}
+
 fn find_on_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let file_name = if !suffix.is_empty() && !name.ends_with(suffix) {
+        format!("{name}{suffix}")
+    } else {
+        name.to_owned()
+    };
     std::env::split_paths(&path)
-        .map(|dir| dir.join(name))
+        .map(|dir| dir.join(&file_name))
         .find(|candidate| candidate.is_file())
 }
 
@@ -245,9 +310,54 @@ mod tests {
     }
 
     #[test]
+    fn recall_args_builds_expected_flags() {
+        assert_eq!(
+            recall_args("abc123", RecallOptions::default()),
+            ["--", "abc123"]
+        );
+        assert_eq!(
+            recall_args(
+                "abc123",
+                RecallOptions {
+                    full: true,
+                    from: Some(10),
+                    lines: None,
+                    grep: Some("error"),
+                },
+            ),
+            ["--full", "--grep", "error", "--", "abc123"]
+        );
+        assert_eq!(
+            recall_args(
+                "abc123",
+                RecallOptions {
+                    full: false,
+                    from: Some(25),
+                    lines: None,
+                    grep: Some(""),
+                },
+            ),
+            ["--from", "25", "--", "abc123"]
+        );
+        assert_eq!(
+            recall_args(
+                "abc123",
+                RecallOptions {
+                    full: false,
+                    from: None,
+                    lines: Some(40),
+                    grep: None,
+                },
+            ),
+            ["--lines", "40", "--", "abc123"]
+        );
+    }
+
+    #[test]
     fn parses_gain_summary() {
         let json = br#"{"summary":{"total_commands":1,"total_input":81,"total_output":13,
-            "total_saved":68,"avg_savings_pct":83.9,"total_time_ms":2}}"#;
+            "total_saved":68,"avg_savings_pct":83.9,"total_time_ms":2,"avg_time_ms":2,
+            "oversized_excluded":0},"output_accounting":{"scope":"project","recall_events":1}}"#;
         assert_eq!(
             parse_gain(json),
             Some(RtkSavings {
@@ -257,6 +367,23 @@ mod tests {
                 saved_tokens: 68
             })
         );
+    }
+
+    fn rtk_at_least(version: &str, want: (u32, u32, u32)) -> bool {
+        let raw = version
+            .trim()
+            .strip_prefix("rtk ")
+            .unwrap_or(version.trim())
+            .split_whitespace()
+            .next()
+            .unwrap_or_default();
+        let mut parts = raw.split('.');
+        let parsed = (
+            parts.next().and_then(|s| s.parse::<u32>().ok()),
+            parts.next().and_then(|s| s.parse::<u32>().ok()),
+            parts.next().and_then(|s| s.parse::<u32>().ok()),
+        );
+        matches!(parsed, (Some(a), Some(b), Some(c)) if (a, b, c) >= want)
     }
 
     /// Exercises the real binary when it's installed.
@@ -273,14 +400,26 @@ mod tests {
             Rewrite::Rewritten("rtk git status".into())
         );
         assert_eq!(rtk.rewrite("echo hi", &dir).await, Rewrite::Unchanged);
+        // Leading `-` must not be parsed by `rtk rewrite` as its own flag (e.g. `--help`).
+        assert_eq!(rtk.rewrite("--help", &dir).await, Rewrite::Unchanged);
+        // v1.3.0 added infrastructure filters (terraform, opentofu, nix, ansible).
+        if let Some(ver) = rtk.version().await
+            && rtk_at_least(&ver, (1, 3, 0))
+        {
+            assert_eq!(
+                rtk.rewrite("terraform plan", &dir).await,
+                Rewrite::Rewritten("rtk terraform plan".into())
+            );
+        }
     }
 
-    /// The rtk this wrapper is checked against is pinned twice (local install and Docker image).
+    /// The rtk this wrapper is checked against is pinned across local install, Docker image,
+    /// NOTICE and README.
     #[test]
     fn rtk_pin_is_the_same_everywhere() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let read = |f: &str| std::fs::read_to_string(root.join(f)).unwrap();
-        let quoted_after = |text: &str, key: &str| -> String {
+        let commit_after = |text: &str, key: &str| -> String {
             let line = text
                 .lines()
                 .find(|l| l.trim_start().starts_with(key))
@@ -291,11 +430,33 @@ mod tests {
                 .unwrap_or_else(|| panic!("no commit in `{line}`"))
                 .to_owned()
         };
-        let justfile = quoted_after(&read("justfile"), "rtk_rev");
-        let dockerfile = quoted_after(&read("crates/backend/Dockerfile"), "ARG RTK_REV");
+        let justfile_text = read("justfile");
+        let dockerfile_text = read("crates/backend/Dockerfile");
+        let notice_text = read("NOTICE");
+
+        let justfile = commit_after(&justfile_text, "rtk_rev");
+        let dockerfile = commit_after(&dockerfile_text, "ARG RTK_REV");
         assert_eq!(
             justfile, dockerfile,
             "justfile rtk_rev vs Dockerfile RTK_REV"
+        );
+        assert!(
+            notice_text.contains(&dockerfile),
+            "NOTICE must name pinned commit {dockerfile}"
+        );
+
+        let tag = dockerfile_text
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("ARG RTK_VERSION="))
+            .expect("Dockerfile ARG RTK_VERSION");
+        let semver = tag.strip_prefix('v').unwrap_or(tag);
+        assert!(
+            justfile_text.contains(&format!("tag {tag}")),
+            "justfile comment must name tag {tag}"
+        );
+        assert!(
+            notice_text.contains(&format!("rtk {semver}")),
+            "NOTICE must name rtk {semver}"
         );
     }
 }

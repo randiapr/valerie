@@ -156,13 +156,24 @@ impl Compressor {
             normalize_in_place(text, &mut stats);
         }
 
-        let stored = futures::future::join_all(
-            pending
-                .iter()
-                .map(|p| inner.store(run, dialect, &p.tool, p.id, p.text.as_str(), &p.shortened)),
-        )
+        // Deduplicate identical blocks within a single request so we never issue concurrent
+        // puts or append duplicate `compressed_blocks` rows for the same `(run, block_id)`.
+        let mut unique: Vec<usize> = Vec::with_capacity(pending.len());
+        let mut seen: HashMap<BlockId, usize> = HashMap::new();
+        for (idx, p) in pending.iter().enumerate() {
+            seen.entry(p.id).or_insert_with(|| {
+                let slot = unique.len();
+                unique.push(idx);
+                slot
+            });
+        }
+        let stored = futures::future::join_all(unique.iter().map(|&idx| {
+            let p = &pending[idx];
+            inner.store(run, dialect, &p.tool, p.id, p.text.as_str(), &p.shortened)
+        }))
         .await;
-        for (p, ok) in pending.into_iter().zip(stored) {
+        for p in pending {
+            let ok = stored[seen[&p.id]];
             if ok {
                 stats.saved_tokens += p
                     .shortened

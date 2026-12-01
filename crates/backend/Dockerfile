@@ -16,8 +16,8 @@ ARG RUST_IMAGE=rust:1.100-trixie
 ARG RUNTIME_IMAGE=debian:trixie-slim
 # rtk's release tag and the commit it must resolve to. `just install-rtk` installs the same
 # build locally: keep both in sync when bumping (crates/core/src/rtk.rs is checked against it).
-ARG RTK_VERSION=v1.2.1
-ARG RTK_REV=d0f0399a5ff8cd1d81325a033f0b2d8864d665f6
+ARG RTK_VERSION=v1.3.0
+ARG RTK_REV=b3693b49c56ce2bf8d6529600a8a586345a6f226
 
 # The dashboard's trunk build, served by the backend so the API stays same-origin (it calls
 # relative /api URLs).
