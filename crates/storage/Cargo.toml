@@ -30,7 +30,7 @@ async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 uuid = { workspace = true, features = ["v7"] }
-chrono = { workspace = true, features = ["clock"] }
+jiff.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 

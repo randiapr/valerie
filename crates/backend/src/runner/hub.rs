@@ -6,7 +6,7 @@
 
 use std::sync::Mutex;
 
-use chrono::{SubsecRound, Utc};
+use jiff::{RoundMode, Timestamp, TimestampRound, Unit};
 use tokio::sync::broadcast;
 use valerie_types::{AgentEvent, RunEvent, RunId};
 
@@ -43,7 +43,13 @@ impl Hub {
             seq: log.last().map_or(0, |e| e.seq + 1),
             // Iceberg stores timestamps with microsecond precision; truncate here so live events
             // served from memory match the stored events on platforms with nanosecond clocks.
-            ts: Utc::now().trunc_subsecs(6),
+            ts: Timestamp::now()
+                .round(
+                    TimestampRound::new()
+                        .smallest(Unit::Microsecond)
+                        .mode(RoundMode::Trunc),
+                )
+                .expect("truncating now to microseconds stays in range"),
             event,
         };
         log.push(ev.clone());
@@ -101,7 +107,7 @@ mod tests {
         let stored = |seq| RunEvent {
             run_id: id,
             seq,
-            ts: Utc::now(),
+            ts: Timestamp::now(),
             event: AgentEvent::AssistantMessage {
                 text: seq.to_string(),
             },
@@ -124,9 +130,9 @@ mod tests {
     fn published_timestamps_match_iceberg_microsecond_precision() {
         let hub = Hub::new(RunId::new());
         let ev = hub.publish(AgentEvent::AssistantMessage { text: "hi".into() });
-        assert_eq!(ev.ts.timestamp_subsec_nanos() % 1_000, 0);
+        assert_eq!(ev.ts.subsec_nanosecond() % 1_000, 0);
         assert_eq!(
-            chrono::DateTime::from_timestamp_micros(ev.ts.timestamp_micros()),
+            Timestamp::from_microsecond(ev.ts.as_microsecond()).ok(),
             Some(ev.ts)
         );
     }

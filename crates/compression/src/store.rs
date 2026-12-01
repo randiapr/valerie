@@ -5,7 +5,7 @@
 //! row per stored block in the `compressed_blocks` Iceberg table (which blocks were shortened,
 //! how, and where their original lives).
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use valerie_storage::TableDef;
 use valerie_storage::codec::{Row, display_col, i64_col, opt_str_col, sat, str_col, ts_col};
 use valerie_storage::datafusion::arrow::array::ArrayRef;
@@ -48,7 +48,7 @@ pub const COMPRESSED_BLOCKS: TableDef = TableDef {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockRow {
     pub run_id: RunId,
-    pub ts: DateTime<Utc>,
+    pub ts: Timestamp,
     pub block_id: BlockId,
     pub tool: Option<String>,
     pub vendor: &'static str,
@@ -93,7 +93,7 @@ mod tests {
         let run = RunId::new();
         let row = BlockRow {
             run_id: run,
-            ts: Utc::now(),
+            ts: Timestamp::now(),
             block_id: id,
             tool: Some("shell".into()),
             vendor: "anthropic",

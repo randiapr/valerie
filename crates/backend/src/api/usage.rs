@@ -3,7 +3,7 @@
 
 use axum::extract::{Query, State};
 use axum::{Extension, Json};
-use chrono::{Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 use valerie_types::{Permission, UsageSummary};
 
@@ -27,6 +27,6 @@ pub async fn get(
 ) -> Result<Json<UsageSummary>, AppError> {
     require_permission(&caller, Permission::UsageRead)?;
     let days = p.days.unwrap_or(30).clamp(1, 366);
-    let since = Utc::now() - Duration::days(days);
+    let since = Timestamp::now() - SignedDuration::from_hours(24 * days);
     Ok(Json(state.store.usage(UsageQuery { since }).await?))
 }

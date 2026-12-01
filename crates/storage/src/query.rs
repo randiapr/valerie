@@ -9,13 +9,13 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::prelude::SessionContext;
 use datafusion::scalar::ScalarValue;
 use iceberg::Catalog;
 use iceberg::arrow::UTC_TIME_ZONE;
 use iceberg_datafusion::IcebergCatalogProvider;
+use jiff::Timestamp;
 
 use crate::table::NAMESPACE;
 
@@ -48,8 +48,8 @@ pub fn table(name: &str) -> String {
 }
 
 /// A `timestamptz` parameter.
-pub fn ts_param(ts: DateTime<Utc>) -> ScalarValue {
-    ScalarValue::TimestampMicrosecond(Some(ts.timestamp_micros()), Some(UTC_TIME_ZONE.into()))
+pub fn ts_param(ts: Timestamp) -> ScalarValue {
+    ScalarValue::TimestampMicrosecond(Some(ts.as_microsecond()), Some(UTC_TIME_ZONE.into()))
 }
 
 pub struct Query {
@@ -84,9 +84,9 @@ impl Query {
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
     use datafusion::arrow::array::ArrayRef;
     use datafusion::arrow::error::ArrowError;
+    use jiff::Timestamp;
 
     use super::*;
     use crate::catalog::build_catalog;
@@ -108,7 +108,7 @@ mod tests {
         fn columns(rows: &[Self]) -> Result<Vec<ArrayRef>, ArrowError> {
             Ok(vec![
                 str_col(rows, |r| r.id),
-                ts_col(rows, |_| Utc::now()),
+                ts_col(rows, |_| Timestamp::now()),
                 opt_str_col(rows, |_| None),
                 i64_col(rows, |r| r.n),
             ])

@@ -253,15 +253,18 @@ pub fn parse_date_time(s: &str) -> Option<i64> {
     let (time, date) = s.split_once(" on ")?;
     let (hm, meridiem) = time.trim().split_once(' ')?;
     let (h, m) = hm.split_once(':')?;
-    let (mut hour, minute): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
+    let (mut hour, minute): (u8, u8) = (h.parse().ok()?, m.parse().ok()?);
     match meridiem.to_ascii_lowercase().as_str() {
         "am" if hour == 12 => hour = 0,
-        "pm" if hour != 12 => hour += 12,
+        "pm" if hour != 12 => hour = hour.checked_add(12)?,
         "am" | "pm" => {}
         _ => return None,
     }
-    let date = chrono::NaiveDate::parse_from_str(date.trim(), "%d %B, %Y").ok()?;
-    Some(date.and_hms_opt(hour, minute, 0)?.and_utc().timestamp())
+    let time =
+        jiff::civil::Time::new(i8::try_from(hour).ok()?, i8::try_from(minute).ok()?, 0, 0).ok()?;
+    let date = jiff::civil::Date::strptime("%d %B, %Y", date.trim()).ok()?;
+    let at = date.to_datetime(time);
+    Some(jiff::tz::Offset::UTC.to_timestamp(at).ok()?.as_second())
 }
 
 #[cfg(test)]
@@ -270,20 +273,19 @@ mod tests {
 
     #[test]
     fn parses_session_dates() {
-        let ts = |s| {
-            parse_date_time(s).map(|t| chrono::DateTime::from_timestamp(t, 0).unwrap().to_rfc3339())
-        };
+        let ts =
+            |s| parse_date_time(s).map(|t| jiff::Timestamp::from_second(t).unwrap().to_string());
         assert_eq!(
             ts("1:56 pm on 8 May, 2023").as_deref(),
-            Some("2023-05-08T13:56:00+00:00")
+            Some("2023-05-08T13:56:00Z")
         );
         assert_eq!(
             ts("12:09 am on 13 September, 2023").as_deref(),
-            Some("2023-09-13T00:09:00+00:00")
+            Some("2023-09-13T00:09:00Z")
         );
         assert_eq!(
             ts("12:30 pm on 1 January, 2024").as_deref(),
-            Some("2024-01-01T12:30:00+00:00")
+            Some("2024-01-01T12:30:00Z")
         );
         assert_eq!(ts("yesterday"), None);
     }

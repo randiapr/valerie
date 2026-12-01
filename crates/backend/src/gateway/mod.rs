@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::http::HeaderMap;
-use chrono::Utc;
+use jiff::Timestamp;
 use serde_json::Value;
 use valerie_compression::engine::tokens::estimate_bytes;
 use valerie_compression::{Compressor, Dialect};
@@ -208,7 +208,7 @@ impl Gateway {
             }
             let row = RtkSavingsRecord {
                 run_id: run,
-                ts: Utc::now(),
+                ts: Timestamp::now(),
                 savings,
             };
             if let Err(e) = store.append_rtk_savings(row).await {

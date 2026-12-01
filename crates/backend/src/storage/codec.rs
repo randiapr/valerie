@@ -182,9 +182,9 @@ pub fn decode_memories(batch: &RecordBatch) -> Result<Vec<MemoryRow>, DecodeErro
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{DateTime, Utc};
     use datafusion::arrow::datatypes::SchemaRef as ArrowSchemaRef;
     use iceberg::arrow::schema_to_arrow_schema;
+    use jiff::Timestamp;
     use valerie_storage::codec::to_batch;
     use valerie_types::{AgentEvent, RunEvent, Usage};
 
@@ -195,7 +195,7 @@ mod tests {
     #[test]
     fn events_round_trip_through_arrow() {
         let run_id = RunId::new();
-        let ts = DateTime::from_timestamp_micros(1_764_000_000_123_456).unwrap();
+        let ts = Timestamp::from_microsecond(1_764_000_000_123_456).unwrap();
         let events = [
             AgentEvent::AssistantMessage { text: "hi".into() },
             AgentEvent::ToolResult {
@@ -231,7 +231,7 @@ mod tests {
     fn usage_cost_is_exact_micros() {
         let rows = vec![UsageRecord {
             run_id: RunId::new(),
-            ts: Utc::now(),
+            ts: Timestamp::now(),
             usage: Usage {
                 provider: "anthropic".into(),
                 model: "claude-opus-5-5".into(),
@@ -253,7 +253,7 @@ mod tests {
         let run = RunRecord {
             run_id: RunId::new(),
             seq: 0,
-            ts: Utc::now(),
+            ts: Timestamp::now(),
             status: valerie_types::RunStatus::Queued,
             source: valerie_types::RunSource::Backend,
             actor: None,
@@ -266,7 +266,7 @@ mod tests {
         to_batch(&[run], arrow_schema(&schema::RUNS)).unwrap();
         let rtk = RtkSavingsRecord {
             run_id: RunId::new(),
-            ts: Utc::now(),
+            ts: Timestamp::now(),
             savings: Default::default(),
         };
         to_batch(&[rtk], arrow_schema(&schema::RTK_SAVINGS)).unwrap();
@@ -278,7 +278,7 @@ mod tests {
             MemoryRow {
                 namespace: "p-0123".into(),
                 record_id: "r1/1/user".into(),
-                ts: DateTime::from_timestamp_micros(1_764_000_000_000_000).unwrap(),
+                ts: Timestamp::from_microsecond(1_764_000_000_000_000).unwrap(),
                 kind: "user".into(),
                 text: "Alice said, \"staging is on 6543\"".into(),
                 project: "github.com/acme/shop".into(),
@@ -288,7 +288,7 @@ mod tests {
             MemoryRow {
                 namespace: "p-0123".into(),
                 record_id: "r1/fact/x".into(),
-                ts: DateTime::from_timestamp_micros(1_764_000_000_000_001).unwrap(),
+                ts: Timestamp::from_microsecond(1_764_000_000_000_001).unwrap(),
                 kind: "fact".into(),
                 text: "Noted".into(),
                 project: "github.com/acme/shop".into(),

@@ -27,8 +27,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use argon2::{Argon2, PasswordHasher, PasswordVerifier};
-use chrono::{DateTime, Utc};
 use futures::future::try_join_all;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use valerie_storage::{CatalogConfig, ObjectError, ObjectStore};
@@ -74,9 +74,9 @@ pub struct User {
 #[derive(Debug, Clone, Serialize)]
 pub struct TokenInfo {
     pub label: String,
-    pub created_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
-    pub last_used_at: Option<DateTime<Utc>>,
+    pub created_at: Timestamp,
+    pub expires_at: Timestamp,
+    pub last_used_at: Option<Timestamp>,
     pub revoked: bool,
 }
 
@@ -194,11 +194,11 @@ enum CasAction<R> {
 }
 
 fn now() -> i64 {
-    Utc::now().timestamp()
+    Timestamp::now().as_second()
 }
 
-fn ts(secs: i64) -> DateTime<Utc> {
-    DateTime::from_timestamp(secs, 0).unwrap_or_default()
+fn ts(secs: i64) -> Timestamp {
+    Timestamp::from_second(secs).unwrap_or_default()
 }
 
 fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
@@ -651,7 +651,7 @@ impl AuthStore {
         user: &User,
         label: &str,
         ttl: Duration,
-    ) -> Result<(String, DateTime<Utc>)> {
+    ) -> Result<(String, Timestamp)> {
         let email = normalize_email(&user.email)?;
         let Some(user_doc) = self.get_user_doc(&email).await? else {
             return Err(AuthError::Invalid(format!("no account for {email}")));
@@ -933,7 +933,7 @@ mod tests {
             .await
             .unwrap();
         assert!(token.starts_with("vlr_") && token.len() > 40);
-        assert!(expires > Utc::now());
+        assert!(expires > Timestamp::now());
         assert_eq!(
             store.user_for_token(&token).await.unwrap(),
             Some(alice.clone())

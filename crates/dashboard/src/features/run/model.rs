@@ -158,7 +158,7 @@ pub fn open_event_stream(id: RunId, on_message: impl Fn(StreamMessage) + 'static
 
 #[cfg(test)]
 mod tests {
-    use chrono::{TimeZone, Utc};
+    use jiff::{civil::datetime, tz::Offset};
     use valerie_types::{AgentEvent, RunStatus};
 
     use super::*;
@@ -193,7 +193,9 @@ mod tests {
         let ev = RunEvent {
             run_id: nil_id(),
             seq: 4,
-            ts: Utc.with_ymd_and_hms(2026, 11, 30, 12, 0, 0).unwrap(),
+            ts: Offset::UTC
+                .to_timestamp(datetime(2026, 11, 30, 12, 0, 0, 0))
+                .unwrap(),
             event: AgentEvent::Status {
                 status: RunStatus::Running,
                 error: None,

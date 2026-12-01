@@ -15,8 +15,8 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use chrono::Utc;
 use futures::StreamExt;
+use jiff::Timestamp;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use valerie_compression::Dialect;
@@ -346,7 +346,7 @@ async fn record(store: std::sync::Arc<dyn RunStore>, id: RunId, usage: Option<Us
     let Some(usage) = usage else { return };
     let row = UsageRecord {
         run_id: id,
-        ts: Utc::now(),
+        ts: Timestamp::now(),
         usage,
     };
     if let Err(e) = store.append_usage(vec![row]).await {

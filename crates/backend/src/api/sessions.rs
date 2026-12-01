@@ -9,7 +9,7 @@
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::{Extension, Json};
-use chrono::Utc;
+use jiff::Timestamp;
 use valerie_types::{
     CreateSessionRequest, CreateSessionResponse, FinishSessionRequest, FinishSessionResponse,
     RetrieveRequest, RetrieveResponse, RunId, RunSource, RunStatus, SessionEventsRequest,
@@ -69,7 +69,7 @@ pub async fn create(
     let record = RunRecord {
         run_id: RunId::new(),
         seq: 0,
-        ts: Utc::now(),
+        ts: Timestamp::now(),
         status: RunStatus::Running,
         source: RunSource::Cli,
         // A logged-in user is the actor; the self-reported header only fills in for the admin

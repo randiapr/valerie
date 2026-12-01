@@ -10,7 +10,6 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
 use datafusion::arrow::array::{
     Array, ArrayRef, BooleanArray, Decimal128Array, Int32Array, Int64Array, StringArray,
     TimestampMicrosecondArray,
@@ -20,6 +19,7 @@ use datafusion::arrow::datatypes::{DataType, SchemaRef as ArrowSchemaRef, TimeUn
 use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::record_batch::RecordBatch;
 use iceberg::arrow::UTC_TIME_ZONE;
+use jiff::Timestamp;
 
 use crate::table::TableDef;
 
@@ -39,9 +39,9 @@ pub fn sat(v: u64) -> i64 {
     i64::try_from(v).unwrap_or(i64::MAX)
 }
 
-pub fn ts_col<T>(rows: &[T], f: impl Fn(&T) -> DateTime<Utc>) -> ArrayRef {
+pub fn ts_col<T>(rows: &[T], f: impl Fn(&T) -> Timestamp) -> ArrayRef {
     Arc::new(
-        TimestampMicrosecondArray::from_iter_values(rows.iter().map(|r| f(r).timestamp_micros()))
+        TimestampMicrosecondArray::from_iter_values(rows.iter().map(|r| f(r).as_microsecond()))
             .with_timezone(UTC_TIME_ZONE),
     )
 }
@@ -185,7 +185,7 @@ impl Cols<'_> {
         Ok(arr.iter().collect())
     }
 
-    pub fn ts(&self, name: &str) -> Result<Vec<DateTime<Utc>>, DecodeError> {
+    pub fn ts(&self, name: &str) -> Result<Vec<Timestamp>, DecodeError> {
         let col = self.column(
             name,
             &DataType::Timestamp(TimeUnit::Microsecond, Some(UTC_TIME_ZONE.into())),
@@ -198,7 +198,7 @@ impl Cols<'_> {
             .enumerate()
             .map(|(row, v)| {
                 let micros = v.ok_or_else(|| null(name, row))?;
-                DateTime::from_timestamp_micros(micros).ok_or_else(|| DecodeError::Value {
+                Timestamp::from_microsecond(micros).map_err(|_| DecodeError::Value {
                     column: name.to_owned(),
                     row,
                     msg: format!("timestamp {micros} out of range"),
@@ -277,7 +277,7 @@ mod tests {
     #[derive(Debug, Clone, PartialEq)]
     struct Example {
         id: String,
-        ts: DateTime<Utc>,
+        ts: Timestamp,
         note: Option<String>,
         n: u64,
     }
@@ -299,13 +299,13 @@ mod tests {
         let rows = vec![
             Example {
                 id: "a".into(),
-                ts: DateTime::from_timestamp_micros(1_764_000_000_123_456).unwrap(),
+                ts: Timestamp::from_microsecond(1_764_000_000_123_456).unwrap(),
                 note: Some("x".into()),
                 n: 7,
             },
             Example {
                 id: "b".into(),
-                ts: DateTime::from_timestamp_micros(1_764_000_000_000_001).unwrap(),
+                ts: Timestamp::from_microsecond(1_764_000_000_000_001).unwrap(),
                 note: None,
                 n: u64::MAX,
             },

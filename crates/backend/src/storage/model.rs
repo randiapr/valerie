@@ -3,7 +3,7 @@
 
 //! Rows stored in the Iceberg tables. Every table is append-only.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use valerie_types::{
     AgentEvent, RtkSavings, RunEvent, RunId, RunSource, RunStatus, Usage, UsageSummary,
 };
@@ -14,7 +14,7 @@ use valerie_types::{
 pub struct RunRecord {
     pub run_id: RunId,
     pub seq: u64,
-    pub ts: DateTime<Utc>,
+    pub ts: Timestamp,
     pub status: RunStatus,
     pub source: RunSource,
     pub actor: Option<String>,
@@ -30,7 +30,7 @@ impl RunRecord {
     pub fn transition(&self, status: RunStatus, error: Option<String>) -> Self {
         Self {
             seq: self.seq + 1,
-            ts: Utc::now(),
+            ts: Timestamp::now(),
             status,
             error,
             ..self.clone()
@@ -44,7 +44,7 @@ impl RunRecord {
 pub struct EventRecord {
     pub run_id: RunId,
     pub seq: u64,
-    pub ts: DateTime<Utc>,
+    pub ts: Timestamp,
     pub kind: String,
     pub tool_name: Option<String>,
     pub payload: String,
@@ -101,7 +101,7 @@ impl EventRecord {
 #[derive(Debug, Clone, PartialEq)]
 pub struct UsageRecord {
     pub run_id: RunId,
-    pub ts: DateTime<Utc>,
+    pub ts: Timestamp,
     pub usage: Usage,
 }
 
@@ -109,7 +109,7 @@ pub struct UsageRecord {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RtkSavingsRecord {
     pub run_id: RunId,
-    pub ts: DateTime<Utc>,
+    pub ts: Timestamp,
     pub savings: RtkSavings,
 }
 
@@ -121,7 +121,7 @@ pub struct MemoryRow {
     pub namespace: String,
     /// Unique within the namespace (`<run>/<turn>/user`, `<run>/fact/<id>`).
     pub record_id: String,
-    pub ts: DateTime<Utc>,
+    pub ts: Timestamp,
     /// `user`, `assistant` or `fact`.
     pub kind: String,
     /// As stored: attributed, secrets masked.
@@ -151,7 +151,7 @@ impl Default for RunQuery {
 
 #[derive(Debug, Clone)]
 pub struct UsageQuery {
-    pub since: DateTime<Utc>,
+    pub since: Timestamp,
 }
 
 pub type UsageReport = UsageSummary;

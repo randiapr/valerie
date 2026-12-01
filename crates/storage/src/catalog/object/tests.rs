@@ -4,10 +4,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use chrono::Utc;
 use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::error::ArrowError;
 use iceberg::io::{FileIOBuilder, MemoryStorageFactory};
+use jiff::Timestamp;
 
 use super::*;
 use crate::codec::{Cols, Row, i64_col, opt_str_col, str_col, ts_col};
@@ -168,7 +168,7 @@ impl Row for Example {
     fn columns(rows: &[Self]) -> std::result::Result<Vec<ArrayRef>, ArrowError> {
         Ok(vec![
             str_col(rows, |r| &r.id),
-            ts_col(rows, |_| Utc::now()),
+            ts_col(rows, |_| Timestamp::now()),
             opt_str_col(rows, |_| None),
             i64_col(rows, |r| r.n),
         ])

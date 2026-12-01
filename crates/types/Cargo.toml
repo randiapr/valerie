@@ -9,10 +9,10 @@ publish = false
 
 [features]
 # Enables id generation (needs an RNG + clock; not used by the wasm dashboard).
-gen = ["uuid/v7", "chrono/clock"]
+gen = ["uuid/v7"]
 
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
-chrono.workspace = true
+jiff.workspace = true

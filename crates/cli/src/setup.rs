@@ -431,7 +431,7 @@ impl Setup {
             Some(c) => format!(
                 "signed in as {} (until {})",
                 c.email,
-                c.expires_at.format("%Y-%m-%d")
+                c.expires_at.strftime("%Y-%m-%d")
             ),
             None => "none yet; the next try signs in through the browser".into(),
         }
@@ -501,7 +501,7 @@ mod tests {
                     token: "saved".into(),
                     email: "a@example.com".into(),
                     name: "A".into(),
-                    expires_at: chrono::Utc::now() + chrono::Duration::days(1),
+                    expires_at: jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24),
                 },
             )
             .unwrap();

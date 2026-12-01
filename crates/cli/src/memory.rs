@@ -78,7 +78,7 @@ pub fn with_memory(prompt: &str, hits: &[MemoryHit]) -> (String, usize) {
         let text = clip(hit.text.trim(), MAX_HIT_CHARS).replace("</memory", "</ memory");
         let when = hit
             .when
-            .map_or("earlier".to_owned(), |w| w.format("%Y-%m-%d").to_string());
+            .map_or("earlier".to_owned(), |w| w.strftime("%Y-%m-%d").to_string());
         let line = format!("- [{when}] {text}");
         if used + line.len() > MAX_BLOCK_CHARS && !lines.is_empty() {
             break;
@@ -210,7 +210,7 @@ impl FactSink for Facts {
 
 #[cfg(test)]
 mod tests {
-    use chrono::DateTime;
+    use jiff::Timestamp;
 
     use super::*;
 
@@ -218,7 +218,7 @@ mod tests {
         MemoryHit {
             id: "x".into(),
             text: text.into(),
-            when: DateTime::from_timestamp(1_764_115_200, 0),
+            when: Timestamp::from_second(1_764_115_200).ok(),
         }
     }
 

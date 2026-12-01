@@ -184,7 +184,7 @@ async fn main() -> anyhow::Result<()> {
                     "Forgot the sign-in for {}, but couldn't revoke it on the backend ({e:#}); \
                      it expires {}.",
                     client.base(),
-                    cred.expires_at.format("%Y-%m-%d")
+                    cred.expires_at.strftime("%Y-%m-%d")
                 ),
             }
             Ok(())
@@ -258,7 +258,7 @@ async fn runs(client: &Client, cmd: RunsCommand, printer: &Printer) -> anyhow::R
                     r.run_id,
                     r.status.as_str(),
                     r.source.as_str(),
-                    r.created_at.format("%Y-%m-%d %H:%M"),
+                    r.created_at.strftime("%Y-%m-%d %H:%M"),
                     r.actor.as_deref().unwrap_or("-"),
                     format_usd(r.cost_micros),
                     prompt.replace('\n', " ")
