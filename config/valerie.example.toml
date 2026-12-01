@@ -45,8 +45,11 @@ min_tokens = 1500
 
 [auth]
 # Built-in accounts, CLI tokens and login codes live on RustFS under <warehouse>/auth/ (or in
-# memory when [storage] catalog = "memory"). Manage accounts with
-# `valerie-backend users add|list|disable|enable|reset-password` and `tokens list|revoke`.
+# memory when [storage] catalog = "memory"). Bootstrap an initial admin with
+# VALERIE_ADMIN_EMAIL + VALERIE_ADMIN_PASSWORD (or the dashboard first-run screen), and manage
+# accounts in the dashboard Users menu or with
+# `valerie-backend users init-admin|add|list|set-role|disable|enable|reset-password` and
+# `tokens list|revoke`.
 
 [memory]
 # Long-term project memory for CLI sessions (memvid). One memory per git project, shared by

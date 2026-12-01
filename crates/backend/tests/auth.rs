@@ -22,8 +22,9 @@ use valerie_backend::state::AppState;
 use valerie_backend::storage::{self, CatalogConfig, RunStore, StorageConfig};
 use valerie_core::{AgentError, AgentSettings, EventSink, RunOutcome};
 use valerie_types::{
-    CSRF_TOKEN_HEADER, CliTokenResponse, CreateRunResponse, CreateSessionResponse,
-    DashboardLoginResponse, Me, Permission, Role, RunSummary, UserProfile,
+    AuthSetupStatus, CSRF_TOKEN_HEADER, CliTokenResponse, CreateRunResponse, CreateSessionResponse,
+    DashboardLoginResponse, Me, Permission, RevokeTokensResponse, Role, RunSummary, UserProfile,
+    UserSummary,
 };
 
 const ADMIN: &str = "admin-token";
@@ -750,4 +751,354 @@ async fn rbac_enforces_admin_head_lead_member_hierarchy() {
             .unwrap();
         assert_eq!(send(&a.router, req).await.0, expected);
     }
+}
+
+#[tokio::test]
+async fn setup_endpoint_initializes_first_admin_once_and_locks_down_auth() {
+    let open = app(None, false).await;
+
+    let (status, _, body) = send(&open.router, get("/api/auth/setup")).await;
+    assert_eq!(status, StatusCode::OK);
+    let initial: AuthSetupStatus = serde_json::from_str(&body).unwrap();
+    assert!(initial.needs_setup);
+    assert!(initial.organization.is_none());
+
+    // Invalid password or empty org name fails with 400 and leaves setup open.
+    for payload in [
+        serde_json::json!({
+            "organization_name": "   ",
+            "email": "admin@example.com",
+            "name": "Initial Admin",
+            "password": "initial admin password!"
+        }),
+        serde_json::json!({
+            "organization_name": "Acme Corp",
+            "email": "admin@example.com",
+            "name": "Initial Admin",
+            "password": "short"
+        }),
+    ] {
+        let bad = Request::post("/api/auth/setup")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap();
+        assert_eq!(send(&open.router, bad).await.0, StatusCode::BAD_REQUEST);
+    }
+    let (_, _, body) = send(&open.router, get("/api/auth/setup")).await;
+    let still_open: AuthSetupStatus = serde_json::from_str(&body).unwrap();
+    assert!(still_open.needs_setup);
+    assert!(still_open.organization.is_none());
+
+    // Valid setup creates the organization + first admin, signs them in, and turns auth on.
+    let create = Request::post("/api/auth/setup")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "organization_name": "Acme Corp",
+                "email": "admin@example.com",
+                "name": "Initial Admin",
+                "password": "initial admin password!"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let (status, headers, body) = send(&open.router, create).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let cookie = cookie_pair(&headers);
+    let csrf = headers
+        .get(CSRF_TOKEN_HEADER)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let resp: DashboardLoginResponse = serde_json::from_str(&body).unwrap();
+    assert_eq!(resp.profile.role, Role::Admin);
+    assert!(resp.profile.has_permission(Permission::UsersManage));
+    let org = resp.organization.expect("organization returned on setup");
+    assert_eq!(org.name, "Acme Corp");
+    assert_eq!(org.slug, "acme-corp");
+
+    // Setup is now closed (returning the configured organization) and anonymous access is rejected.
+    let (_, _, body) = send(&open.router, get("/api/auth/setup")).await;
+    let after: AuthSetupStatus = serde_json::from_str(&body).unwrap();
+    assert!(!after.needs_setup);
+    assert_eq!(after.organization.as_ref(), Some(&org));
+    assert_eq!(
+        send(&open.router, get("/api/me")).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Authenticated `/api/me` and `/api/auth/login` both return the initialized organization.
+    let (status, _, me_body) = send(
+        &open.router,
+        with_token("GET", "/api/me", &resp.token, serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<Me>(&me_body).unwrap().organization,
+        Some(org.clone())
+    );
+    let (_, _, _, login_resp) =
+        dashboard_login(&open.router, "admin@example.com", "initial admin password!").await;
+    assert_eq!(login_resp.organization, Some(org));
+
+    let second = Request::post("/api/auth/setup")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "organization_name": "Other Org",
+                "email": "other@example.com",
+                "name": "Other",
+                "password": "another long password!"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    assert_eq!(send(&open.router, second).await.0, StatusCode::CONFLICT);
+
+    // The newly initialized admin can immediately reach `/api/users`.
+    let list_req = Request::get("/api/users")
+        .header(header::AUTHORIZATION, format!("Bearer {}", resp.token))
+        .header(header::COOKIE, &cookie)
+        .header(CSRF_TOKEN_HEADER, &csrf)
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, body) = send(&open.router, list_req).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let users: Vec<UserSummary> = serde_json::from_str(&body).unwrap();
+    assert_eq!(users.len(), 1);
+    assert_eq!(users[0].email, "admin@example.com");
+    assert_eq!(users[0].role, Role::Admin);
+
+    // With `VALERIE_API_TOKEN` set, public setup is always disabled even before any accounts exist.
+    let with_admin_token = app(Some(ADMIN), false).await;
+    let (_, _, body) = send(&with_admin_token.router, get("/api/auth/setup")).await;
+    assert!(
+        !serde_json::from_str::<AuthSetupStatus>(&body)
+            .unwrap()
+            .needs_setup
+    );
+    let blocked = Request::post("/api/auth/setup")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "organization_name": "Evil Org",
+                "email": "attacker@example.com",
+                "name": "Attacker",
+                "password": "attacker long password!"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    assert_eq!(
+        send(&with_admin_token.router, blocked).await.0,
+        StatusCode::CONFLICT
+    );
+}
+
+#[tokio::test]
+async fn user_management_api_enforces_rbac_and_full_crud_lifecycle() {
+    let a = app(None, false).await;
+    let pw = "management long password";
+    for (email, name, role) in [
+        ("member@example.com", "M", Role::Member),
+        ("lead@example.com", "L", Role::Lead),
+        ("head@example.com", "H", Role::Head),
+        ("admin@example.com", "Admin One", Role::Admin),
+    ] {
+        a.auth
+            .add_user_with_role(email, name, pw, role)
+            .await
+            .unwrap();
+    }
+
+    let (member_tok, member_cookie, member_csrf, _) =
+        dashboard_login(&a.router, "member@example.com", pw).await;
+    let (lead_tok, lead_cookie, lead_csrf, _) =
+        dashboard_login(&a.router, "lead@example.com", pw).await;
+    let (head_tok, head_cookie, head_csrf, _) =
+        dashboard_login(&a.router, "head@example.com", pw).await;
+    let (admin_tok, admin_cookie, mut admin_csrf, _) =
+        dashboard_login(&a.router, "admin@example.com", pw).await;
+
+    // Non-admin roles cannot list or create users.
+    for (tok, cookie, csrf) in [
+        (&member_tok, &member_cookie, &member_csrf),
+        (&lead_tok, &lead_cookie, &lead_csrf),
+        (&head_tok, &head_cookie, &head_csrf),
+    ] {
+        let req = Request::get("/api/users")
+            .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+            .header(header::COOKIE, cookie)
+            .header(CSRF_TOKEN_HEADER, csrf)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(send(&a.router, req).await.0, StatusCode::FORBIDDEN);
+    }
+
+    // Direct non-dashboard call (no session cookie / CSRF) is rejected with 403.
+    assert_eq!(
+        send(
+            &a.router,
+            with_token("GET", "/api/users", &admin_tok, serde_json::json!({})),
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+
+    // Admin creates a new user.
+    let create = Request::post("/api/users")
+        .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+        .header(header::COOKIE, &admin_cookie)
+        .header(CSRF_TOKEN_HEADER, &admin_csrf)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "email": "newbie@example.com",
+                "name": "Newbie",
+                "password": "newbie long password!",
+                "role": "lead"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let (status, _, body) = send(&a.router, create).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let created: UserSummary = serde_json::from_str(&body).unwrap();
+    assert_eq!(created.email, "newbie@example.com");
+    assert_eq!(created.role, Role::Lead);
+    assert!(!created.disabled);
+
+    // Duplicate email -> 409 Conflict.
+    let dup = Request::post("/api/users")
+        .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+        .header(header::COOKIE, &admin_cookie)
+        .header(CSRF_TOKEN_HEADER, &admin_csrf)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "email": "newbie@example.com",
+                "name": "Duplicate",
+                "password": "newbie long password!",
+                "role": "member"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    assert_eq!(send(&a.router, dup).await.0, StatusCode::CONFLICT);
+
+    // Admin cannot disable or demote themselves.
+    let self_disable = Request::patch("/api/users/admin%40example.com")
+        .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+        .header(header::COOKIE, &admin_cookie)
+        .header(CSRF_TOKEN_HEADER, &admin_csrf)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"disabled":true}"#))
+        .unwrap();
+    assert_eq!(
+        send(&a.router, self_disable).await.0,
+        StatusCode::BAD_REQUEST
+    );
+
+    let self_demote = Request::patch("/api/users/admin%40example.com")
+        .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+        .header(header::COOKIE, &admin_cookie)
+        .header(CSRF_TOKEN_HEADER, &admin_csrf)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"role":"head"}"#))
+        .unwrap();
+    assert_eq!(
+        send(&a.router, self_demote).await.0,
+        StatusCode::BAD_REQUEST
+    );
+
+    // Self display-name edit succeeds and refreshes `x-csrf-token` so the next request still works.
+    let self_rename = Request::patch("/api/users/admin%40example.com")
+        .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+        .header(header::COOKIE, &admin_cookie)
+        .header(CSRF_TOKEN_HEADER, &admin_csrf)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"name":"Admin Prime"}"#))
+        .unwrap();
+    let (status, headers, body) = send(&a.router, self_rename).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let renamed: UserSummary = serde_json::from_str(&body).unwrap();
+    assert_eq!(renamed.name, "Admin Prime");
+    admin_csrf = headers
+        .get(CSRF_TOKEN_HEADER)
+        .expect("refreshed x-csrf-token header on self edit")
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    // Update another user's name, role, and disabled state.
+    let patch = Request::patch("/api/users/newbie%40example.com")
+        .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+        .header(header::COOKIE, &admin_cookie)
+        .header(CSRF_TOKEN_HEADER, &admin_csrf)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            r#"{"name":"Senior Newbie","role":"head","disabled":true}"#,
+        ))
+        .unwrap();
+    let (status, _, body) = send(&a.router, patch).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let updated: UserSummary = serde_json::from_str(&body).unwrap();
+    assert_eq!(updated.name, "Senior Newbie");
+    assert_eq!(updated.role, Role::Head);
+    assert!(updated.disabled);
+
+    // Reset password for member revokes existing dashboard token and allows login with new password.
+    let reset = Request::post("/api/users/member%40example.com/reset-password")
+        .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+        .header(header::COOKIE, &admin_cookie)
+        .header(CSRF_TOKEN_HEADER, &admin_csrf)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"password":"brand new member password"}"#))
+        .unwrap();
+    assert_eq!(send(&a.router, reset).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(
+        send(
+            &a.router,
+            with_token("GET", "/api/me", &member_tok, serde_json::json!({})),
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (fresh_member_tok, _, _, _) =
+        dashboard_login(&a.router, "member@example.com", "brand new member password").await;
+
+    // Revoke tokens endpoint revokes the freshly issued token and reports the count.
+    let revoke = Request::post("/api/users/member%40example.com/tokens/revoke")
+        .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+        .header(header::COOKIE, &admin_cookie)
+        .header(CSRF_TOKEN_HEADER, &admin_csrf)
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, body) = send(&a.router, revoke).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let revoked: RevokeTokensResponse = serde_json::from_str(&body).unwrap();
+    assert_eq!(revoked.revoked, 1);
+    assert_eq!(
+        send(
+            &a.router,
+            with_token("GET", "/api/me", &fresh_member_tok, serde_json::json!({})),
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Unknown user -> 404 Not Found.
+    let missing = Request::patch("/api/users/nobody%40example.com")
+        .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+        .header(header::COOKIE, &admin_cookie)
+        .header(CSRF_TOKEN_HEADER, &admin_csrf)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"name":"Nobody"}"#))
+        .unwrap();
+    assert_eq!(send(&a.router, missing).await.0, StatusCode::NOT_FOUND);
 }

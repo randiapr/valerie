@@ -9,8 +9,11 @@ use std::io::BufRead;
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
-use valerie_backend::auth::{AuthStore, LoginLimiter};
-use valerie_backend::config::{Config, ENV_API_TOKEN};
+use valerie_backend::auth::{AuthStore, InitAdminOutcome, LoginLimiter};
+use valerie_backend::config::{
+    Config, DEFAULT_ADMIN_NAME, ENV_ADMIN_EMAIL, ENV_ADMIN_NAME, ENV_ADMIN_PASSWORD, ENV_API_TOKEN,
+    ENV_ORG_NAME, ENV_ORG_SLUG, InitAdminEnv, InitOrgEnv,
+};
 use valerie_backend::gateway::Gateway;
 use valerie_backend::memory::MemoryService;
 use valerie_backend::runner::{RigExecutor, RunManager, RunnerConfig};
@@ -55,6 +58,19 @@ enum UsersCommand {
         /// RBAC role (`admin`, `head`, `lead`, or `member`).
         #[arg(long, default_value = "member")]
         role: Role,
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Create an initial admin account (and optional organization) if not already present (idempotent).
+    InitAdmin {
+        #[arg(long, env = ENV_ADMIN_EMAIL)]
+        email: String,
+        #[arg(long, env = ENV_ADMIN_NAME, default_value = DEFAULT_ADMIN_NAME)]
+        name: String,
+        #[arg(long, env = ENV_ORG_NAME)]
+        org_name: Option<String>,
+        #[arg(long, env = ENV_ORG_SLUG)]
+        org_slug: Option<String>,
         #[arg(long)]
         password_stdin: bool,
     },
@@ -129,6 +145,49 @@ async fn admin(cfg: &Config, command: Command) -> anyhow::Result<()> {
                     .add_user_with_role(&email, &name, &read_password(password_stdin)?, role)
                     .await?;
                 println!("created {} ({}, {})", user.email, user.name, user.role);
+            }
+            UsersCommand::InitAdmin {
+                email,
+                name,
+                org_name,
+                org_slug,
+                password_stdin,
+            } => {
+                if let Some(org_name) = org_name.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    let (org, created) = auth
+                        .init_organization(org_name, org_slug.as_deref())
+                        .await?;
+                    if created {
+                        println!("created organization {} ({})", org.name, org.slug);
+                    } else {
+                        println!(
+                            "organization {} ({}) already exists (unchanged)",
+                            org.name, org.slug
+                        );
+                    }
+                }
+                let password = if password_stdin {
+                    read_password(true)?
+                } else if let Some(env_pw) = std::env::var(ENV_ADMIN_PASSWORD)
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                {
+                    env_pw
+                } else {
+                    read_password(false)?
+                };
+                match auth.init_admin(&email, &name, &password).await? {
+                    InitAdminOutcome::Created(user) => {
+                        println!("created admin {} ({})", user.email, user.name);
+                    }
+                    InitAdminOutcome::AlreadyExists(user) => {
+                        println!(
+                            "admin {} already exists ({}, unchanged)",
+                            user.email, user.role
+                        );
+                    }
+                }
             }
             UsersCommand::List => {
                 for u in auth.list_users().await? {
@@ -217,11 +276,49 @@ async fn main() -> anyhow::Result<()> {
             .await
             .context("opening the account store")?,
     );
+    if let Some(org_env) = InitOrgEnv::from_env() {
+        let (org, created) = auth
+            .init_organization(&org_env.name, org_env.slug.as_deref())
+            .await
+            .context("initializing organization")?;
+        if created {
+            tracing::info!(
+                organization = %org.name,
+                slug = %org.slug,
+                "created organization"
+            );
+        } else {
+            tracing::info!(
+                organization = %org.name,
+                slug = %org.slug,
+                "organization already exists"
+            );
+        }
+    }
+    if let Some(init) = InitAdminEnv::from_env()? {
+        match auth
+            .init_admin(&init.email, &init.name, &init.password)
+            .await
+            .context("initializing admin account")?
+        {
+            InitAdminOutcome::Created(user) => {
+                tracing::info!(
+                    email = %user.email,
+                    name = %user.name,
+                    "created initial admin account"
+                );
+            }
+            InitAdminOutcome::AlreadyExists(user) => {
+                tracing::info!(email = %user.email, "initial admin account already exists");
+            }
+        }
+    }
     let api_token = std::env::var(ENV_API_TOKEN).ok().filter(|t| !t.is_empty());
     if api_token.is_none() && !auth.has_users().await? {
         tracing::warn!(
             "no {ENV_API_TOKEN} and no accounts: API authentication is DISABLED \
-             (add one with `valerie-backend users add`)"
+             (set {ENV_ADMIN_EMAIL}/{ENV_ADMIN_PASSWORD}, use the dashboard setup screen, \
+             or run `valerie-backend users init-admin`)"
         );
     }
 

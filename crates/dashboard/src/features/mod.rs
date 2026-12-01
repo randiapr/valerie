@@ -6,4 +6,6 @@
 pub mod auth;
 pub mod run;
 pub mod runs;
+pub mod setup;
 pub mod usage;
+pub mod users;

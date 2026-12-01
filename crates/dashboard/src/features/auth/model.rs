@@ -4,17 +4,18 @@
 //! Auth Model: dashboard login, `/api/me` session verification, logout, and `x-csrf-token`
 //! JSON profile decoding.
 
-use valerie_types::{DashboardLoginRequest, DashboardLoginResponse, Me, UserProfile};
+use valerie_types::{DashboardLoginRequest, DashboardLoginResponse, Me, Organization, UserProfile};
 
 use crate::model::error::ApiError;
 use crate::model::{http, storage};
 
-/// Authenticated session payload returned by login or `/api/me`.
+/// Authenticated session payload returned by login, setup, or `/api/me`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthResult {
     pub token: String,
     pub csrf_raw: String,
     pub profile: UserProfile,
+    pub organization: Option<Organization>,
 }
 
 /// Parses the `x-csrf-token` JSON header into a [`UserProfile`], falling back to the response
@@ -63,6 +64,7 @@ pub async fn login_password(email: &str, password: &str) -> Result<AuthResult, A
         token: resp.body.token,
         csrf_raw,
         profile,
+        organization: resp.body.organization,
     })
 }
 
@@ -76,6 +78,7 @@ pub async fn login_token(token: &str) -> Result<AuthResult, ApiError> {
         token: token.to_owned(),
         csrf_raw,
         profile,
+        organization: resp.body.organization,
     })
 }
 
@@ -90,6 +93,7 @@ pub async fn verify_session() -> Result<AuthResult, ApiError> {
         token,
         csrf_raw,
         profile,
+        organization: resp.body.organization,
     })
 }
 
@@ -134,6 +138,7 @@ mod tests {
             admin: false,
             role: Role::Admin,
             permissions: Role::Admin.permissions(),
+            organization: None,
         };
         assert!(require_authenticated_me(&anon_me, None).is_err());
         let anon_csrf = UserProfile::for_role(None, None, Role::Admin).to_header_json();
@@ -145,6 +150,7 @@ mod tests {
             admin: true,
             role: Role::Admin,
             permissions: Role::Admin.permissions(),
+            organization: None,
         };
         assert!(require_authenticated_me(&admin_me, None).is_err());
         let (raw, profile) = require_authenticated_me(&admin_me, Some(&anon_csrf)).unwrap();

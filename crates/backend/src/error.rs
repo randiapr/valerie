@@ -6,6 +6,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
+use crate::auth::AuthError;
 use crate::memory::MemoryServiceError;
 use crate::runner::CreateRunError;
 use crate::storage::StoreError;
@@ -24,6 +25,8 @@ pub enum AppError {
     Conflict(String),
     #[error(transparent)]
     Store(#[from] StoreError),
+    #[error(transparent)]
+    Auth(AuthError),
     /// Long-term memory is off, starting, or failed to start.
     #[error("{0}")]
     Unavailable(String),
@@ -32,6 +35,18 @@ pub enum AppError {
     /// Reading a stored original back failed.
     #[error(transparent)]
     Compression(valerie_compression::RetrieveError),
+}
+
+impl From<AuthError> for AppError {
+    fn from(e: AuthError) -> Self {
+        match e {
+            AuthError::Invalid(msg) => Self::BadRequest(msg),
+            AuthError::AlreadyExists(_)
+            | AuthError::AlreadyInitialized
+            | AuthError::Conflict(_) => Self::Conflict(e.to_string()),
+            other => Self::Auth(other),
+        }
+    }
 }
 
 impl From<valerie_compression::RetrieveError> for AppError {
@@ -75,6 +90,10 @@ impl IntoResponse for AppError {
                 tracing::error!(error = %e, "storage error");
                 StatusCode::INTERNAL_SERVER_ERROR
             }
+            Self::Auth(e) => {
+                tracing::error!(error = %e, "auth error");
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
             Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Memory(e) => {
                 tracing::error!(error = %e, "memory error");
@@ -88,6 +107,7 @@ impl IntoResponse for AppError {
         let message = match &self {
             // Don't leak storage internals to clients.
             Self::Store(_) => "storage error".to_owned(),
+            Self::Auth(_) => "auth error".to_owned(),
             Self::Memory(_) => "memory error".to_owned(),
             Self::Compression(_) => "compression storage error".to_owned(),
             other => other.to_string(),

@@ -5,14 +5,20 @@
 //! JSON profile in memory (backed server-side by `tower-sessions`).
 
 use std::sync::Mutex;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(target_arch = "wasm32")]
 const TOKEN_KEY: &str = "valerie_api_token";
+#[cfg(target_arch = "wasm32")]
+const SIDEBAR_COLLAPSED_KEY: &str = "valerie_sidebar_collapsed";
 
 static CSRF_TOKEN: Mutex<Option<String>> = Mutex::new(None);
 
 #[cfg(not(target_arch = "wasm32"))]
 static TEST_TOKEN: Mutex<String> = Mutex::new(String::new());
+#[cfg(not(target_arch = "wasm32"))]
+static TEST_SIDEBAR_COLLAPSED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_arch = "wasm32")]
 fn local_storage() -> Option<web_sys::Storage> {
@@ -71,6 +77,32 @@ pub fn clear_csrf_token() {
 pub fn clear_session() {
     save_token("");
     clear_csrf_token();
+}
+
+pub fn load_sidebar_collapsed() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        local_storage()
+            .and_then(|s| s.get_item(SIDEBAR_COLLAPSED_KEY).ok().flatten())
+            .is_some_and(|v| v == "1" || v == "true")
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        TEST_SIDEBAR_COLLAPSED.load(Ordering::Relaxed)
+    }
+}
+
+pub fn save_sidebar_collapsed(collapsed: bool) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let Some(s) = local_storage() {
+            let _ = s.set_item(SIDEBAR_COLLAPSED_KEY, if collapsed { "1" } else { "0" });
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        TEST_SIDEBAR_COLLAPSED.store(collapsed, Ordering::Relaxed);
+    }
 }
 
 /// Percent-encodes a query parameter value (`encodeURIComponent` in the browser, RFC 3986
