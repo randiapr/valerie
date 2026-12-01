@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 use valerie_core::{AgentError, AgentSettings, EventSink, Rtk, RunOutcome};
@@ -103,7 +103,7 @@ pub enum CreateRunError {
 
 struct ActiveRun {
     record: Mutex<RunRecord>,
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
     hub: Arc<Hub>,
     cancel: CancellationToken,
     totals: Arc<Mutex<(u64, u64, i64)>>,
@@ -246,7 +246,7 @@ impl RunManager {
         let record = RunRecord {
             run_id,
             seq: 0,
-            ts: Utc::now(),
+            ts: Timestamp::now(),
             status: RunStatus::Queued,
             source: RunSource::Backend,
             actor,

@@ -367,13 +367,15 @@ impl SidebarViewModel {
 
 #[cfg(test)]
 mod tests {
-    use chrono::{TimeZone, Utc};
+    use jiff::{civil::datetime, tz::Offset};
     use valerie_types::{Role, RunSource, RunStatus};
 
     use super::*;
 
     fn sample_run(actor: Option<&str>) -> RunSummary {
-        let ts = Utc.with_ymd_and_hms(2026, 11, 30, 12, 0, 0).unwrap();
+        let ts = Offset::UTC
+            .to_timestamp(datetime(2026, 11, 30, 12, 0, 0, 0))
+            .unwrap();
         RunSummary {
             run_id: "00000000-0000-0000-0000-000000000000".parse().unwrap(),
             status: RunStatus::Running,

@@ -8,7 +8,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -214,7 +214,7 @@ pub struct RunEvent {
     pub run_id: RunId,
     /// Monotonic per run, starting at 0.
     pub seq: u64,
-    pub ts: DateTime<Utc>,
+    pub ts: Timestamp,
     pub event: AgentEvent,
 }
 
@@ -314,7 +314,7 @@ pub struct MemoryHit {
     /// What was said, attributed: `Alice said, "…"`.
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub when: Option<DateTime<Utc>>,
+    pub when: Option<Timestamp>,
 }
 
 /// `POST /api/sessions/{id}/memory/turns`: one finished turn, verbatim. `assistant` is `None`
@@ -458,7 +458,7 @@ pub struct CliTokenResponse {
     pub token: String,
     pub email: String,
     pub name: String,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
 }
 
 /// HTTP header carrying the serialized JSON [`UserProfile`] (with role and permissions).
@@ -664,7 +664,7 @@ pub struct DashboardLoginRequest {
 pub struct DashboardLoginResponse {
     pub token: String,
     pub profile: UserProfile,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
 }
 
 /// `GET /api/me`.
@@ -729,8 +729,8 @@ pub struct RunSummary {
     pub repo: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
     #[serde(default)]
     pub input_tokens: u64,
     #[serde(default)]

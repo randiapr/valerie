@@ -7973,7 +7973,7 @@ dependencies = [
 
 [[package]]
 name = "valerie-backend"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "argon2",
@@ -7981,13 +7981,13 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.23.1",
- "chrono",
  "clap",
  "datafusion",
  "futures",
  "getrandom 0.4.3",
  "http-body-util",
  "iceberg",
+ "jiff 1.0.3",
  "regex",
  "reqwest 0.13.5",
  "rpassword",
@@ -8016,12 +8016,12 @@ dependencies = [
 
 [[package]]
 name = "valerie-bench"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
- "chrono",
  "clap",
  "futures",
+ "jiff 1.0.3",
  "regex",
  "serde",
  "serde_json",
@@ -8036,15 +8036,15 @@ dependencies = [
 
 [[package]]
 name = "valerie-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
- "chrono",
  "clap",
  "futures",
  "getrandom 0.3.4",
+ "jiff 1.0.3",
  "libc",
  "reqwest 0.13.5",
  "rustyline",
@@ -8065,10 +8065,10 @@ dependencies = [
 
 [[package]]
 name = "valerie-compression"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
- "chrono",
  "futures",
+ "jiff 1.0.3",
  "serde",
  "serde_json",
  "sha2 0.11.2",
@@ -8081,10 +8081,9 @@ dependencies = [
 
 [[package]]
 name = "valerie-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "axum",
- "chrono",
  "futures",
  "libc",
  "rig-agent",
@@ -8102,12 +8101,12 @@ dependencies = [
 
 [[package]]
 name = "valerie-dashboard"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
- "chrono",
  "console_error_panic_hook",
  "futures",
  "gloo-net 0.8.0",
+ "jiff 1.0.3",
  "js-sys",
  "leptos",
  "leptos_router",
@@ -8120,7 +8119,7 @@ dependencies = [
 
 [[package]]
 name = "valerie-memory"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -8137,15 +8136,15 @@ dependencies = [
 
 [[package]]
 name = "valerie-storage"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "async-trait",
- "chrono",
  "datafusion",
  "iceberg",
  "iceberg-datafusion",
  "iceberg-storage-opendal",
+ "jiff 1.0.3",
  "opendal",
  "serde",
  "serde_json",
@@ -8159,9 +8158,9 @@ dependencies = [
 
 [[package]]
 name = "valerie-types"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
- "chrono",
+ "jiff 1.0.3",
  "serde",
  "serde_json",
  "uuid",

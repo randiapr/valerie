@@ -6,7 +6,7 @@
 
 use std::sync::Mutex;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use valerie_types::{
@@ -215,7 +215,7 @@ impl EventItem {
 #[derive(Default)]
 struct RunStreamTracker {
     last_seq: Option<u64>,
-    latest_status: Option<(RunStatus, Option<String>, DateTime<Utc>)>,
+    latest_status: Option<(RunStatus, Option<String>, Timestamp)>,
     active_cancel: Option<StreamCancel>,
 }
 
@@ -452,7 +452,7 @@ impl RunViewModel {
 
 #[cfg(test)]
 mod tests {
-    use chrono::TimeZone;
+    use jiff::{civil::datetime, tz::Offset};
     use valerie_types::{Role, RtkSavings, UserProfile};
 
     use super::*;
@@ -468,8 +468,10 @@ mod tests {
         "00000000-0000-0000-0000-000000000000".parse().unwrap()
     }
 
-    fn summary(status: RunStatus, source: RunSource, actor: Option<&str>, sec: u32) -> RunSummary {
-        let ts = Utc.with_ymd_and_hms(2026, 11, 30, 12, 0, sec).unwrap();
+    fn summary(status: RunStatus, source: RunSource, actor: Option<&str>, sec: i8) -> RunSummary {
+        let ts = Offset::UTC
+            .to_timestamp(datetime(2026, 11, 30, 12, 0, sec, 0))
+            .unwrap();
         RunSummary {
             run_id: nil_id(),
             status,
@@ -497,7 +499,9 @@ mod tests {
 
     #[test]
     fn projects_all_agent_event_variants() {
-        let ts = Utc.with_ymd_and_hms(2026, 11, 30, 8, 9, 10).unwrap();
+        let ts = Offset::UTC
+            .to_timestamp(datetime(2026, 11, 30, 8, 9, 10, 0))
+            .unwrap();
         let make = |seq, event| RunEvent {
             run_id: nil_id(),
             seq,
@@ -600,7 +604,9 @@ mod tests {
             let vm = RunViewModel::new_detached(id, authed(Some("bob@x.com"), Role::Member));
 
             // Newer SSE status arrives BEFORE `get_run` resolves.
-            let later = Utc.with_ymd_and_hms(2026, 11, 30, 12, 0, 20).unwrap();
+            let later = Offset::UTC
+                .to_timestamp(datetime(2026, 11, 30, 12, 0, 20, 0))
+                .unwrap();
             let status_ev = RunEvent {
                 run_id: id,
                 seq: 1,

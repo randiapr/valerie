@@ -16,7 +16,7 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -34,7 +34,7 @@ pub struct Credential {
     pub token: String,
     pub email: String,
     pub name: String,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
 }
 
 /// `credentials.json`: one credential per backend URL.
@@ -95,7 +95,7 @@ impl Credentials {
         self.read()
             .backends
             .remove(backend)
-            .filter(|c| c.expires_at > Utc::now())
+            .filter(|c| c.expires_at > Timestamp::now())
     }
 
     pub fn put(&self, backend: &str, credential: Credential) -> anyhow::Result<()> {
@@ -408,7 +408,7 @@ mod tests {
             token: token.into(),
             email: "a@example.com".into(),
             name: "A".into(),
-            expires_at: Utc::now() + chrono::Duration::days(days),
+            expires_at: Timestamp::now() + jiff::SignedDuration::from_hours(24 * days),
         };
         assert_eq!(creds.get("http://a"), None);
         creds.put("http://a", cred("vlr_a", 90)).unwrap();
@@ -444,7 +444,7 @@ mod tests {
                         token: "vlr_test".into(),
                         email: "a@example.com".into(),
                         name: "A".into(),
-                        expires_at: Utc::now() + chrono::Duration::days(90),
+                        expires_at: Timestamp::now() + jiff::SignedDuration::from_hours(24 * 90),
                     })
                 }
             }),

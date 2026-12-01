@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use valerie_types::{
@@ -27,7 +27,7 @@ const POLL_INTERVAL: Duration = Duration::from_secs(5);
 pub struct RunRowItem {
     pub run_id: RunId,
     pub status: RunStatus,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
     pub cost_micros: i64,
     pub href: String,
     pub prompt_preview: String,
@@ -259,7 +259,7 @@ impl NewRunFormViewModel {
 
 #[cfg(test)]
 mod tests {
-    use chrono::TimeZone;
+    use jiff::{civil::datetime, tz::Offset};
     use valerie_types::{Role, UserProfile};
 
     use super::*;
@@ -272,7 +272,9 @@ mod tests {
     }
 
     fn sample_summary(prompt: &str, source: RunSource) -> RunSummary {
-        let ts = Utc.with_ymd_and_hms(2026, 11, 30, 12, 0, 0).unwrap();
+        let ts = Offset::UTC
+            .to_timestamp(datetime(2026, 11, 30, 12, 0, 0, 0))
+            .unwrap();
         RunSummary {
             run_id: "00000000-0000-0000-0000-000000000000".parse().unwrap(),
             status: RunStatus::Running,
@@ -294,7 +296,7 @@ mod tests {
     fn projects_run_summary_row_item() {
         let long_prompt = "a".repeat(150);
         let summary = sample_summary(&long_prompt, RunSource::Cli);
-        let now_ms = summary.created_at.timestamp_millis() + 180_000;
+        let now_ms = summary.created_at.as_millisecond() + 180_000;
         let row = RunRowItem::from_summary(summary, now_ms);
 
         assert_eq!(row.prompt_preview.chars().count(), 120);

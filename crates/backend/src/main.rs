@@ -163,10 +163,10 @@ async fn admin(cfg: &Config, command: Command) -> anyhow::Result<()> {
                     println!(
                         "{:<24} created {}  expires {}  last used {}{}",
                         t.label,
-                        t.created_at.format("%Y-%m-%d"),
-                        t.expires_at.format("%Y-%m-%d"),
+                        t.created_at.strftime("%Y-%m-%d"),
+                        t.expires_at.strftime("%Y-%m-%d"),
                         t.last_used_at.map_or("never".to_owned(), |d| d
-                            .format("%Y-%m-%d %H:%M")
+                            .strftime("%Y-%m-%d %H:%M")
                             .to_string()),
                         if t.revoked { "  (revoked)" } else { "" }
                     );

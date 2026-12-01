@@ -10,6 +10,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and valerie adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (pre-1.0: MINOR bumps may include breaking changes).
 
+## [0.3.1] - 2026-12-01
+
+### Changed
+
+- Replaced `chrono` across the workspace (`valerie-types`, `valerie-storage`, `valerie-compression`,
+  `valerie-backend`, `valerie-cli`, `valerie-dashboard`, and `valerie-bench`) with `jiff` 1.0,
+  removing the unused dependency from `valerie-core` and keeping RFC 3339 UTC JSON serialization
+  and microsecond Iceberg timestamp storage unchanged.
+
 ## [0.3.0] - 2026-11-30
 
 ### Added

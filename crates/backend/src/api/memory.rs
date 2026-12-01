@@ -8,7 +8,7 @@
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
-use chrono::Utc;
+use jiff::Timestamp;
 use valerie_types::{
     MemoryRecallRequest, MemoryRecallResponse, MemoryTurnRequest, RememberRequest, RunId,
 };
@@ -79,7 +79,7 @@ pub async fn turn(
         &who,
         &req.user,
         req.assistant.as_deref(),
-        Utc::now(),
+        Timestamp::now(),
     );
     state.memory.put(&scope, &origin, records).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -106,7 +106,7 @@ pub async fn remember(
         &RunId::new().to_string(),
         &who,
         fact,
-        Utc::now(),
+        Timestamp::now(),
     );
     state.memory.put(&scope, &origin, vec![record]).await?;
     Ok(StatusCode::NO_CONTENT)

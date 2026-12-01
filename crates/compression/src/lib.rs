@@ -32,7 +32,7 @@ mod store;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use chrono::Utc;
+use jiff::Timestamp;
 use serde_json::Value;
 use tokio::task::JoinHandle;
 use valerie_storage::{
@@ -270,7 +270,7 @@ impl Inner {
         }
         let row = BlockRow {
             run_id: run,
-            ts: Utc::now(),
+            ts: Timestamp::now(),
             block_id: id,
             tool: Some(tool.to_owned()),
             vendor: dialect.as_str(),

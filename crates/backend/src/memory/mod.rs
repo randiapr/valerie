@@ -24,7 +24,7 @@ pub mod mask;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use valerie_memory::{
     MemoryBackend, MemoryError, MemoryRecord, MemoryStore, RecallMode, RecallQuery,
 };
@@ -274,7 +274,7 @@ impl MemoryService {
                         .map(|r| MemoryRecord {
                             id: r.record_id.clone(),
                             text: r.text.clone(),
-                            timestamp: Some(r.ts.timestamp()),
+                            timestamp: Some(r.ts.as_second()),
                         })
                         .collect(),
                 )
@@ -325,7 +325,7 @@ impl MemoryService {
                 .map(|h| MemoryHit {
                     id: h.id,
                     text: h.text,
-                    when: h.timestamp.and_then(|t| DateTime::from_timestamp(t, 0)),
+                    when: h.timestamp.and_then(|t| Timestamp::from_second(t).ok()),
                 })
                 .collect(),
             fallback: recall.fallback,
@@ -351,8 +351,8 @@ impl MemoryService {
                 record_id: r.id.clone(),
                 ts: r
                     .timestamp
-                    .and_then(|t| DateTime::from_timestamp(t, 0))
-                    .unwrap_or_else(Utc::now),
+                    .and_then(|t| Timestamp::from_second(t).ok())
+                    .unwrap_or_else(Timestamp::now),
                 kind: kind_of(&r.id).to_owned(),
                 text: r.text.clone(),
                 project: scope.project.clone(),
@@ -436,29 +436,29 @@ pub fn turn_records(
     who: &str,
     user: &str,
     assistant: Option<&str>,
-    at: DateTime<Utc>,
+    at: Timestamp,
 ) -> Vec<MemoryRecord> {
     let mut records = vec![MemoryRecord {
         id: format!("{run}/{turn}/user"),
         text: said(who, user),
-        timestamp: Some(at.timestamp()),
+        timestamp: Some(at.as_second()),
     }];
     if let Some(reply) = assistant.map(str::trim).filter(|r| !r.is_empty()) {
         records.push(MemoryRecord {
             id: format!("{run}/{turn}/assistant"),
             text: said("Valerie", reply),
-            timestamp: Some(at.timestamp()),
+            timestamp: Some(at.as_second()),
         });
     }
     records
 }
 
 /// The record for a fact the agent chose to remember in `who`'s session.
-pub fn fact_record(run: &str, id: &str, who: &str, fact: &str, at: DateTime<Utc>) -> MemoryRecord {
+pub fn fact_record(run: &str, id: &str, who: &str, fact: &str, at: Timestamp) -> MemoryRecord {
     MemoryRecord {
         id: format!("{run}/fact/{id}"),
         text: format!("Noted in {who}'s session: \"{}\"", mask::mask(fact.trim())),
-        timestamp: Some(at.timestamp()),
+        timestamp: Some(at.as_second()),
     }
 }
 
@@ -506,7 +506,7 @@ mod tests {
     async fn the_index_is_rebuilt_from_storage() {
         let store = iceberg().await;
         let scope = Scope::of(Some("github.com/acme/shop"), None).unwrap();
-        let at = Utc::now();
+        let at = Timestamp::now();
 
         // One process stores two turns and a fact, then commits both index and storage.
         let first =
@@ -647,7 +647,7 @@ mod tests {
                 "Alice",
                 "staging database port is 6543",
                 None,
-                Utc::now(),
+                Timestamp::now(),
             ),
         )
         .await
@@ -679,7 +679,7 @@ mod tests {
                     "Alice",
                     "staging database port is 6543",
                     None,
-                    Utc::now(),
+                    Timestamp::now(),
                 ),
             )
             .await
@@ -735,7 +735,7 @@ mod tests {
 
     #[test]
     fn records_are_attributed_masked_and_clipped() {
-        let at = DateTime::from_timestamp(1_764_000_000, 0).unwrap();
+        let at = Timestamp::from_second(1_764_000_000).unwrap();
         let r = turn_records(
             "run1",
             3,
@@ -771,7 +771,7 @@ mod tests {
     async fn recall_skips_the_asking_session_and_commits_in_batches() {
         let m = MemoryService::ready(Arc::new(KeywordBackend::new()), 5);
         let scope = Scope::of(Some("github.com/org/repo"), None).unwrap();
-        let at = Utc::now();
+        let at = Timestamp::now();
         assert!(
             m.put(
                 &scope,
@@ -809,7 +809,7 @@ mod tests {
             .hits;
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].text, "Alice said, \"staging runs on port 6543\"");
-        assert_eq!(hits[0].when.map(|w| w.timestamp()), Some(at.timestamp()));
+        assert_eq!(hits[0].when.map(|w| w.as_second()), Some(at.as_second()));
         assert!(
             m.recall(&scope, "staging port", None, "s1/")
                 .await

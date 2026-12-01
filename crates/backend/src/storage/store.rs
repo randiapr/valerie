@@ -137,7 +137,7 @@ impl RunStore for IcebergStore {
 mod tests {
     use std::sync::Arc;
 
-    use chrono::{Duration, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use valerie_types::{AgentEvent, RtkSavings, RunSource, RunStatus, Usage};
 
     use super::*;
@@ -149,7 +149,7 @@ mod tests {
         RunRecord {
             run_id,
             seq: 0,
-            ts: Utc::now(),
+            ts: Timestamp::now(),
             status: RunStatus::Queued,
             source: RunSource::Backend,
             actor: Some("tester".into()),
@@ -176,7 +176,7 @@ mod tests {
         let row = |ns: &str, id: &str, secs: i64, text: &str| MemoryRow {
             namespace: ns.into(),
             record_id: id.into(),
-            ts: chrono::DateTime::from_timestamp(1_764_000_000 + secs, 0).unwrap(),
+            ts: Timestamp::from_second(1_764_000_000 + secs).unwrap(),
             kind: "user".into(),
             text: text.into(),
             project: "github.com/acme/shop".into(),
@@ -247,7 +247,7 @@ mod tests {
             EventRecord::from(&RunEvent {
                 run_id,
                 seq: seq as u64,
-                ts: Utc::now(),
+                ts: Timestamp::now(),
                 event,
             })
         })
@@ -256,7 +256,7 @@ mod tests {
         store
             .append_usage(vec![UsageRecord {
                 run_id,
-                ts: Utc::now(),
+                ts: Timestamp::now(),
                 usage: Usage {
                     provider: "anthropic".into(),
                     model: "claude-opus-5-5".into(),
@@ -271,7 +271,7 @@ mod tests {
         store
             .append_rtk_savings(RtkSavingsRecord {
                 run_id,
-                ts: Utc::now(),
+                ts: Timestamp::now(),
                 savings: RtkSavings {
                     commands: 3,
                     input_tokens: 900,
@@ -310,7 +310,7 @@ mod tests {
 
         let usage = store
             .usage(UsageQuery {
-                since: Utc::now() - Duration::days(1),
+                since: Timestamp::now() - SignedDuration::from_hours(24),
             })
             .await
             .unwrap();
@@ -334,7 +334,7 @@ mod tests {
         assert!(store.events(RunId::new(), None).await.unwrap().is_empty());
         let usage = store
             .usage(UsageQuery {
-                since: Utc::now() - Duration::days(1),
+                since: Timestamp::now() - SignedDuration::from_hours(24),
             })
             .await
             .unwrap();
@@ -390,7 +390,7 @@ mod tests {
             .append_memories(vec![MemoryRow {
                 namespace: namespace.clone(),
                 record_id: format!("{run_id}/1/user"),
-                ts: Utc::now(),
+                ts: Timestamp::now(),
                 kind: "user".into(),
                 text: "Alice said, \"staging is on 6543\"".into(),
                 project: "github.com/acme/shop".into(),
@@ -425,7 +425,7 @@ mod tests {
             store
                 .append_rtk_savings(RtkSavingsRecord {
                     run_id,
-                    ts: Utc::now(),
+                    ts: Timestamp::now(),
                     savings: RtkSavings {
                         commands: 1,
                         input_tokens: saved * 3,
