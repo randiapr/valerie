@@ -1,0 +1,15 @@
+# TODO: Evaluate an Apache-2.0 metrics/telemetry alternative (e.g. OpenTelemetry / tracing-metrics)
+# or drop this stub once upstream HelixDB fixes `crates/metrics/Cargo.toml` (currently declaring
+# stale `AGPL-3.0` and pulling `MPL-2.0` via `dirs` -> `option-ext`).
+
+[package]
+name = "helix-metrics"
+version = "0.1.1"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Apache-2.0 no-op stub replacing HelixDB's helix-metrics until a permissive metrics alternative is chosen"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }

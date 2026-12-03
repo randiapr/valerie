@@ -1,0 +1,31 @@
+# Dedicated `valerie-context` config for deploy/docker-compose.yml (mounted at /etc/valerie/context.toml).
+# Embedded HelixDB v3.9.0 backed by RustFS (S3) with bounded local NVMe hybrid caches +
+# in-process Qwen3-Embedding-0.6B INT8 ONNX.
+
+listen = "0.0.0.0:8789"
+mode = "writer"
+
+[storage]
+kind = "s3"
+bucket = "valerie-helix"
+region = "us-east-1"
+endpoint = "http://rustfs:9000"
+allow_http = true
+database = "valerie-context"
+
+[cache]
+enabled = true
+dir = "/var/cache/valerie-context"
+vector_memory_mib = 128
+slate_memory_mib = 128
+slate_disk_mib = 512
+object_store_disk_mib = 1024
+fts_memory_mib = 32
+fts_disk_mib = 256
+
+[embedding]
+cache_dir = "/var/lib/valerie-context/models"
+dimension = 768
+max_tokens = 1536
+batch_size = 4
+intra_threads = 2

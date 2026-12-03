@@ -5,10 +5,14 @@
 //! The memory is always the session's project's ([`Scope::of`] its `repo` and actor), and
 //! only the session's user (or the admin token) may use it.
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
 use jiff::Timestamp;
+use serde::Deserialize;
+use valerie_memory::context::{
+    ContextRecallRequest, ContextRecallResponse, LineageResponse, UpsertContextNodesRequest,
+};
 use valerie_types::{
     MemoryRecallRequest, MemoryRecallResponse, MemoryTurnRequest, RememberRequest, RunId,
 };
@@ -110,4 +114,45 @@ pub async fn remember(
     );
     state.memory.put(&scope, &origin, vec![record]).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LineageParams {
+    pub id: String,
+}
+
+pub async fn upsert_context_nodes(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Principal>,
+    Path(id): Path<RunId>,
+    Json(req): Json<UpsertContextNodesRequest>,
+) -> Result<StatusCode, AppError> {
+    let (scope, _, _) = scope(&state, &caller, id).await?;
+    state.memory.upsert_context_nodes(&scope, req.nodes).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn recall_context(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Principal>,
+    Path(id): Path<RunId>,
+    Json(req): Json<ContextRecallRequest>,
+) -> Result<Json<ContextRecallResponse>, AppError> {
+    let (scope, _, _) = scope(&state, &caller, id).await?;
+    Ok(Json(state.memory.recall_context(&scope, req).await?))
+}
+
+pub async fn context_lineage(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Principal>,
+    Path(id): Path<RunId>,
+    Query(q): Query<LineageParams>,
+) -> Result<Json<LineageResponse>, AppError> {
+    let (scope, _, _) = scope(&state, &caller, id).await?;
+    state
+        .memory
+        .context_lineage(&scope, &q.id)
+        .await?
+        .map(Json)
+        .ok_or(AppError::NotFound)
 }

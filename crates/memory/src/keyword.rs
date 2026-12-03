@@ -3,8 +3,8 @@
 
 //! A [`MemoryBackend`] kept in memory that ranks by how many query words a record contains.
 //! It has no embeddings, no stemming and no persistence: it exists so callers can test their
-//! use of [`MemoryStore`] without the embedding model. Like memvid, records become searchable
-//! only after [`MemoryStore::commit`].
+//! use of [`MemoryStore`] without a context service or embedding model. Records become searchable
+//! after [`MemoryStore::commit`].
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};

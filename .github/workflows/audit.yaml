@@ -47,7 +47,7 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
 
   # Rules advisories don't cover (deny.toml): permissive licenses only, no wildcard version
-  # requirements, crates.io plus the memvid fork only (`just deny` locally).
+  # requirements, crates.io plus HelixDB git dependencies only (`just deny` locally).
   # Advisories are left to the job above so their ignore list lives in one place.
   deny:
     name: cargo deny

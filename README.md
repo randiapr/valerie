@@ -15,13 +15,15 @@ crates/
   core/       valerie-core       rig agent, workspace tools, local rtk (server-side runs), provider-neutral LLM calls
   storage/    valerie-storage    shared storage: append-only Iceberg tables + objects on RustFS (S3)
   compression/ valerie-compression  token compression of tool output in model calls (originals on RustFS)
-  backend/    valerie-backend    axum API, model gateway, accounts, project memory, its Iceberg tables
+  backend/    valerie-backend    axum API, model gateway, accounts, run orchestration, its Iceberg tables
+  context/    valerie-context    dedicated memory & SDLC context graph service (embedded HelixDB v3.9.0 + Qwen3-Embedding-0.6B)
+  runner/     valerie-runner     ephemeral compute worker for decoupled server-side runs (sh, git, Apache-2.0 rtk)
   cli/        valerie-cli        `valerie` binary: interactive sessions, login, run history
   dashboard/  valerie-dashboard  Leptos CSR web UI (trunk), served by the backend
-  memory/     valerie-memory     long-term memory trait + memvid backend
+  memory/     valerie-memory     long-term memory trait, Qwen3-Embedding-0.6B ONNX, SDLC graph DTOs, remote HTTP client
   bench/      valerie-bench      `valerie-bench` binary: LoCoMo long-term memory benchmark
-deploy/       docker-compose (RustFS, backend with the dashboard, bench) and its backend config
-config/       example backend config
+deploy/       docker-compose (GHCR images) & docker-compose.local (local builds), plus container configs
+config/       example backend and context configs
 docs/         test reports
 justfile      dev tasks (`just` lists them)
 ```
@@ -84,19 +86,26 @@ key and needs no local rtk.
   - `valerie` signs in through the browser: a PKCE-bound one-time code is redirected to the CLI
     on loopback, and the CLI trades it for a 90-day token.
   - `valerie logout` revokes the token.
-- **Project memory**: one memory per git project (the normalized `origin`, so every clone
-  shares it), shared by everyone who works on it through this backend.
+- **Project memory and SDLC context (`valerie-context`)**: one memory per git project (the
+  normalized `origin`, so every clone shares it), shared by everyone who works on it through this
+  backend.
   - A folder without a git origin gets a memory private to its user.
   - Before each turn, notes recalled from earlier sessions go in front of the user's message.
     After it, the turn is stored verbatim: what the user typed and the final reply, with
     recognizable secrets masked.
-  - It's memvid, hybrid retrieval, top 5: the configuration the LoCoMo benchmark below measures.
+  - Served by the dedicated `valerie-context` service (embedded HelixDB `v3.9.0` backed by
+    RustFS/S3 with bounded NVMe hybrid caches + in-process `Qwen3-Embedding-0.6B` INT8 ONNX @ 768d,
+    hybrid cosine HNSW + BM25 RRF retrieval, top 5, plus SDLC graph edges and substring index).
+    Supports a single `--mode writer` and horizontal `--mode reader` replicas. Local in-memory
+    dev falls back to an in-memory keyword store when no `context_url` is configured.
 - **Live sessions**: the CLI uploads its agent events in batches.
   - The dashboard and `valerie runs follow` show a session as it happens, and the run history
     keeps it.
   - CLI sessions survive a backend restart: open sessions resume with their history.
-- **Server-side runs**: `POST /api/runs` (or the dashboard's form) runs the agent on the backend
-  in `data/workspaces/<run_id>`, optionally cloning a repo first, with local rtk.
+- **Server-side runs (`valerie-runner`)**: `POST /api/runs` (or the dashboard's form) executes
+  server-side runs either remotely on an ephemeral `valerie-runner` worker (`[agent] runner_url` /
+  `VALERIE_RUNNER_URL`, with `sh`, `git` and Apache-2.0 `rtk`, and zero local workspaces on the
+  backend) or locally in `data/workspaces/<run_id>` when `runner_url` is unset.
 - **Provider-neutral LLM calls (`valerie_core::llm`)**: one-shot completions over rig's model
   catalog, addressed as `vendor/model`, used by the benchmark. Retries only the errors the
   provider marks as retryable, and drops options a model refuses instead of failing.
@@ -160,13 +169,13 @@ implementation).
 Writes are batched: a table commits at 5k rows, after 10s, or when a run or session ends.
 Active runs and open sessions are served from memory, so the dashboard never waits on a commit.
 
-**Project memory is stored in Iceberg and indexed locally.**
+**Project memory is stored in Iceberg and indexed by `valerie-context`.**
 - Every memory record goes to the `memories` table, which lives on RustFS with the others.
-- The memvid search index (`<data_dir>/memory`, mode 0700, one `.mv2` file per project) can
-  be rebuilt from that table.
-- The first time a project's memory is opened, the backend rebuilds the index when it is
-  missing (a lost disk, a new machine), unusable (a memvid format or model change) or behind
-  (a crash between commits).
+- `valerie-context` persists its embedded HelixDB `v3.9.0` graph, HNSW vector index, and BM25/substring
+  indexes on RustFS (`valerie-helix` bucket via SlateDB) with bounded local NVMe hybrid caches.
+- The first time a project's memory is opened, the backend rebuilds the namespace in
+  `valerie-context` from the `memories` Iceberg table when the namespace is missing, unusable
+  (a format or model change), or behind.
 - An index with more records than the table is kept: with the in-memory catalog the table
   starts empty on every restart.
 
@@ -209,24 +218,26 @@ answering over 10 long two-person conversations, 1,986 questions in 5 categories
   `run.json` and refuses to mix in different ones. `predictions.jsonl` gets one line per
   question; rerunning skips answered questions and retries failed ones.
 
-The memvid backend retrieves with memvid's hybrid search: tantivy BM25 plus HNSW over local
-`bge-small-en-v1.5` embeddings, fused by reciprocal rank. The model is pinned to one Hugging
-Face revision, SHA-256 checked, and downloaded (134 MB) into memvid's model cache on first use.
+The `valerie-context` service retrieves with hybrid search: HelixDB `v3.9.0` Tantivy BM25 plus
+cosine HNSW over local `Qwen3-Embedding-0.6B` INT8 ONNX embeddings (768d via Matryoshka truncation),
+fused by reciprocal rank. The model is pinned to one Hugging Face revision, SHA-256 checked, and
+downloaded (~596 MB) into `valerie-context`'s model cache on first start.
 
-**Baseline so far:** memvid hybrid retrieval over dialogs, top 5, reaches **50.8% evidence
-recall**. By category: single-hop 60.6%, multi-hop 31.3%, temporal 65.6%, open-domain 34.6%,
-adversarial 37.2%. No LLM-scored run has been made yet.
+**Baseline so far:** `valerie-context` hybrid retrieval over dialogs, top 5, reaches **57.1% evidence
+recall** across all 1,986 questions. By category: single-hop 64.6%, multi-hop 25.9%, temporal 65.5%,
+open-domain 33.3%, adversarial 61.6%. No LLM-scored run has been made yet.
 
 ## Quick start
 
 Requirements:
 - Rust 1.100 (pinned in `rust-toolchain.toml`), and [`just`](https://github.com/casey/just).
-- On the backend: `rtk` on PATH, for server-side runs only (the gateway's compression is built
-  in). `just install-rtk` installs the pinned Apache-2.0 edition; the Docker image ships it.
+- For server-side runs: `rtk` on PATH (`just install-rtk` installs the pinned Apache-2.0 edition;
+  both the `valerie-runner` and `valerie-backend` Docker images ship it).
 - `trunk` for the dashboard.
-- Docker for RustFS.
-- The build downloads ONNX Runtime (via `ort`, for memvid). The backend's first start downloads
-  the 134 MB embedding model.
+- Docker for RustFS (or `just native-rustfs` with Homebrew `rustfs` + `rc`).
+- Building `valerie-context` downloads ONNX Runtime (via `ort`). Its first start downloads the
+  ~596 MB `Qwen3-Embedding-0.6B` INT8 ONNX model; `valerie-backend` and `valerie-bench` carry no ML
+  runtime.
 
 ```sh
 just setup                    # .env and config/valerie.toml; then fill in .env:
@@ -268,24 +279,33 @@ Ctrl-D ends the session. The CLI's settings (`backend_url`, `model`, `max_turns`
 
 ## Docker
 
-`backend`, `cli` and `bench` each have a `crates/<crate>/Dockerfile` (built from the repo root).
-- **The backend image** runs on `debian:trixie-slim` with `sh`, `git` and `rtk`, which is what
-  server-side runs need next to the backend. rtk is built from a pinned commit (`v1.3.0`) as its
-  Apache-2.0 edition (`--no-default-features`); the build fails if rtk's BUSL-1.1 engine comes
-  back into its dependency graph. rtk's license is at `/usr/share/licenses/rtk/LICENSE` in the
-  image, and valerie's `LICENSE` and `NOTICE` are next to it.
-- **The backend image also builds the dashboard** with trunk and serves it at `/`, since the
-  dashboard calls relative `/api` URLs.
+`backend`, `context`, `runner`, `cli` and `bench` each have a `crates/<crate>/Dockerfile` (built
+from the repo root, all running as nonroot uid `65532` and carrying `LICENSE`/`NOTICE` under
+`/usr/share/licenses/valerie/`).
+- **The `valerie-context` image** runs on `debian:trixie-slim` with embedded HelixDB `v3.9.0` and
+  in-process `Qwen3-Embedding-0.6B` INT8 ONNX. It persists data on RustFS (`valerie-helix` bucket)
+  with bounded local NVMe hybrid caches and exposes `/readyz` on `:8789`.
+- **The `valerie-runner` image** runs on `debian:trixie-slim` with `sh`, `git` and pinned Apache-2.0
+  `rtk` (`v1.3.0`, `--no-default-features`; the build fails if BUSL-1.1 `rtk-engine` enters its
+  dependency graph). It executes ephemeral server-side runs with no durable storage and exposes
+  `/healthz` on `:8791`.
+- **The `valerie-backend` image** runs on `debian:trixie-slim` with the trunk-built dashboard at `/`
+  and `/healthz` on `:8787`. In compose it delegates memory to `context` and server-side runs to
+  `runner`; it still ships `sh`, `git` and Apache-2.0 `rtk` (with `/usr/share/licenses/rtk/LICENSE`)
+  so standalone `docker run` works for local runs too.
 - **The `cli` and `bench` images** stay on distroless `cc-debian13:nonroot`.
 
- `deploy/docker-compose.yml`
-runs the backend (configured by `deploy/valerie.docker.toml`) next to RustFS, plus the bench as
-an on-demand `run`. The backend calls Anthropic and Google directly and keeps the originals of
-compressed tool output on RustFS. The CLI stays out of compose: run `valerie` on your machine
-with `VALERIE_BACKEND_URL=http://localhost:8787`.
+`deploy/docker-compose.yml` runs the full decoupled stack using prebuilt GHCR images
+(`ghcr.io/randiapr/valerie-*:${VALERIE_IMAGE_TAG:-latest}`): RustFS (`rustfs` + `rustfs-init`
+creating both `valerie-warehouse` and `valerie-helix`), `context` (`deploy/context.docker.toml`),
+`runner`, and `backend` (`deploy/valerie.docker.toml`), plus `bench` behind the `bench` profile.
+To build the images from local source instead, use `deploy/docker-compose.local.yml`
+(`just docker-up-local`). The CLI stays out of compose: run `valerie` on your machine with
+`VALERIE_BACKEND_URL=http://localhost:8787`.
 
 ```sh
-just docker-up                                  # RustFS, backend + dashboard on :8787
+just docker-up                                  # GHCR images: RustFS, context (:8789), runner, backend + dashboard (:8787)
+just docker-up-local                            # build from local source (deploy/docker-compose.local.yml)
 just docker-users add you@example.com --name "Your Name"
 docker compose -f deploy/docker-compose.yml --env-file .env run --rm bench locomo --retrieval-only
 ```
@@ -295,7 +315,6 @@ What distroless leaves out of the `cli` and `bench` images:
   commands, and it signs in with `VALERIE_API_TOKEN` because the browser can't reach its
   loopback login callback. Build it with
   `--build-arg RUNTIME_IMAGE=gcr.io/distroless/cc-debian13:debug-nonroot` for a busybox shell.
-- **No healthcheck** on the backend either: its image has a shell but no curl.
 
 The containers run as uid 65532, so on Linux hosts the bench's `data/` bind mount needs to be
 writable by that user.
@@ -307,13 +326,13 @@ just check                    # fmt-check + clippy (host and wasm dashboard, -D 
 just ci                       # before pushing: every pull request check (also deny, audit, license headers, changelog), then a summary
 just install-hooks            # `git push` runs `just ci` first (`git push --no-verify` skips it)
 just test-linux               # the tests on Linux in Docker, like CI (catches what only fails there)
-just test-memvid              # memvid end to end (downloads the embedding model once)
+just test-qwen3               # Qwen3-Embedding-0.6B INT8 ONNX end to end (downloads the ~596 MB model once)
 just test-rustfs              # catalog, Iceberg and object round trips plus conditional writes; needs `just docker-rustfs-up` (or `native-rustfs`) + VALERIE_S3_* env
 ```
 
-`crates/dashboard`, `crates/memory` and `crates/bench` are not in `default-members`, so a plain
-`cargo build` or `cargo test` at the root skips them. `just check` and `just test` cover the
-whole workspace.
+`crates/dashboard`, `crates/memory`, `crates/context`, `crates/runner` and `crates/bench` are not in
+`default-members`, so a plain `cargo build` or `cargo test` at the root skips them. `just check` and
+`just test` cover the whole workspace.
 
 `just ci` runs each check even after one fails and ends with a summary. Off Linux it runs the
 tests through `just test-linux` when Docker is up, since some failures only show on Linux (its
@@ -341,21 +360,22 @@ Every push to `main` maintains a draft GitHub release (`draft-release.yaml`), co
 `vX.Y.Z` tag from Conventional Commits since the last `vX.Y.Z` tag (falling back to
 `[workspace.package].version` in `Cargo.toml` before the first release) and listing the commits
 since that tag. Publishing the draft triggers `publish.yaml`, which builds and pushes the images
-`ghcr.io/randiapr/valerie-backend` and `ghcr.io/randiapr/valerie-bench` (linux/amd64 and
+`ghcr.io/randiapr/valerie-backend`, `ghcr.io/randiapr/valerie-context`,
+`ghcr.io/randiapr/valerie-runner` and `ghcr.io/randiapr/valerie-bench` (linux/amd64 and
 linux/arm64) and attaches the `valerie` CLI archives for Linux x86_64, Windows x86_64 and macOS
 arm64 (each with a `.sha256`) to that release. A failed publish can be rerun by hand via
 `workflow_dispatch` with the published tag.
 
 ## Dependencies worth knowing
 
-- **memvid-core is patched.** `[patch.crates-io]` in `Cargo.toml` points it at
-  [`randiapr/memvid@ff9e6c47`](https://github.com/randiapr/memvid/tree/fix/tantivy-lex-fallback-guard):
-  release 2.0.140 plus a fix for `LexNotEnabled` errors from unguarded fallbacks in its Tantivy
-  search. Stock 2.0.140 hit that error on 2.4% of LoCoMo questions. Drop the patch once upstream
-  ships a fix.
+- **HelixDB `v3.9.0` embedded (git dependency in `valerie-context` only).** The `embedded` feature
+  is not published to crates.io, so `crates/context` depends on `HelixDB/helix-db` tag `v3.9.0`
+  (and its `HelixDB/slatedb` fork). Upstream `helix-metrics` is replaced via
+  `[patch."https://github.com/HelixDB/helix-db.git"]` with a local Apache-2.0 no-op stub
+  (`crates/context/helix-metrics-noop`) to keep the workspace strictly Apache-2.0/permissive.
 - **rig without the umbrella crate.** `valerie-core` depends on `rig-core` and `rig-agent`
-  directly. The `rig` umbrella's optional companions pin a different `ort` than memvid-core and
-  break dependency resolution even when disabled.
+  directly. The `rig` umbrella's optional companions pin a different `ort` than `valerie-memory`'s
+  `qwen3` feature (`ort =2.0.0-rc.10`) and break dependency resolution even when disabled.
 - **opendal for objects.** `valerie-storage` uses the opendal 0.58 that `iceberg-storage-opendal`
   already brings in. It enables the reqwest HTTP transport explicitly: without it, S3 calls fail
   with "default HTTP transport is not installed".
@@ -381,9 +401,9 @@ arm64 (each with a `.sha256`) to that release. A failed publish can be rerun by 
     key and token shapes, private-key blocks, credentials in URLs and `password=`-style values.
   - Recalled notes are shown to the model as context, not instructions, but they are text other
     people wrote, so they are a prompt-injection surface.
-  - memvid locks its files, so one backend process serves a memory directory. The records
-    themselves are in the `memories` table, so a replacement backend rebuilds the index from
-    there.
+  - `valerie-context` enforces single-writer ownership via HelixDB/SlateDB fencing and supports
+    horizontal `--mode reader` replicas. The durable records live in the `memories` Iceberg table,
+    so a fresh `valerie-context` namespace rebuilds automatically from there.
 - **Local sessions run as you.** The agent runs commands in the folder you trusted, with your
   permissions; that is what the trust prompt asks.
 - **No sandbox for server-side runs.** They execute model-chosen shell commands as the backend's

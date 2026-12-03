@@ -6,9 +6,12 @@ name: Publish
 #
 # For a published release `vX.Y.Z` (or pre-release `vX.Y.Z-...`), this workflow:
 #   - builds and pushes the images `valerie-backend` (crates/backend/Dockerfile:
-#     API, gateway, dashboard, rtk) and `valerie-bench` (crates/bench/Dockerfile)
-#     to GHCR, multi-arch (linux/amd64 + linux/arm64), tagged `X.Y.Z`, `X.Y`,
-#     from 1.0 on `X`, `sha-<short>` and `latest` (not for a pre-release);
+#     API, gateway, dashboard, rtk), `valerie-context` (crates/context/Dockerfile:
+#     embedded HelixDB v3.9.0 + Qwen3-Embedding-0.6B), `valerie-runner`
+#     (crates/runner/Dockerfile: ephemeral compute worker with rtk) and
+#     `valerie-bench` (crates/bench/Dockerfile) to GHCR, multi-arch
+#     (linux/amd64 + linux/arm64), tagged `X.Y.Z`, `X.Y`, from 1.0 on `X`,
+#     `sha-<short>` and `latest` (not for a pre-release);
 #   - builds the `valerie` CLI for Linux x86_64, Windows x86_64 and macOS arm64,
 #     packages each archive with its `.sha256`, and uploads them to the release.
 #
@@ -134,9 +137,9 @@ jobs:
       - name: Image names
         run: echo "IMAGE_PREFIX=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/valerie-" >> "$GITHUB_ENV"
 
-      # Both builds run in one buildx builder, one after the other, so the Dockerfiles' shared cargo
-      # cache mounts (`valerie-target`, `valerie-cargo-*`, `valerie-ort`) carry the backend's compiled
-      # dependencies over to the bench. Each image is pushed by digest only, without a tag: the
+      # All four builds run in one buildx builder, one after the other, so the Dockerfiles' shared
+      # cargo cache mounts (`valerie-target`, `valerie-cargo-*`, `valerie-ort`) carry compiled
+      # dependencies across images. Each image is pushed by digest only, without a tag: the
       # `merge` job tags the manifest list. The tag rule here only gives the image its
       # `org.opencontainers.image.version` label.
       - name: Labels for valerie-backend
@@ -157,6 +160,44 @@ jobs:
           outputs: type=image,name=${{ env.IMAGE_PREFIX }}backend,push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=backend-${{ matrix.arch }}
           cache-to: type=gha,scope=backend-${{ matrix.arch }},mode=max
+
+      - name: Labels for valerie-context
+        id: meta-context
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE_PREFIX }}context
+          tags: type=semver,pattern={{version}},value=v${{ needs.plan.outputs.version }}
+
+      - name: Push valerie-context
+        id: push-context
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: crates/context/Dockerfile
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta-context.outputs.labels }}
+          outputs: type=image,name=${{ env.IMAGE_PREFIX }}context,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=context-${{ matrix.arch }}
+          cache-to: type=gha,scope=context-${{ matrix.arch }},mode=max
+
+      - name: Labels for valerie-runner
+        id: meta-runner
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE_PREFIX }}runner
+          tags: type=semver,pattern={{version}},value=v${{ needs.plan.outputs.version }}
+
+      - name: Push valerie-runner
+        id: push-runner
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: crates/runner/Dockerfile
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta-runner.outputs.labels }}
+          outputs: type=image,name=${{ env.IMAGE_PREFIX }}runner,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=runner-${{ matrix.arch }}
+          cache-to: type=gha,scope=runner-${{ matrix.arch }},mode=max
 
       - name: Labels for valerie-bench
         id: meta-bench
@@ -181,10 +222,16 @@ jobs:
       - name: Export digests
         env:
           BACKEND: ${{ steps.push-backend.outputs.digest }}
+          CONTEXT: ${{ steps.push-context.outputs.digest }}
+          RUNNER: ${{ steps.push-runner.outputs.digest }}
           BENCH: ${{ steps.push-bench.outputs.digest }}
         run: |
-          mkdir -p /tmp/digests/backend /tmp/digests/bench
-          touch "/tmp/digests/backend/${BACKEND#sha256:}" "/tmp/digests/bench/${BENCH#sha256:}"
+          mkdir -p /tmp/digests/backend /tmp/digests/context /tmp/digests/runner /tmp/digests/bench
+          touch \
+            "/tmp/digests/backend/${BACKEND#sha256:}" \
+            "/tmp/digests/context/${CONTEXT#sha256:}" \
+            "/tmp/digests/runner/${RUNNER#sha256:}" \
+            "/tmp/digests/bench/${BENCH#sha256:}"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -200,7 +247,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        image: [backend, bench]
+        image: [backend, context, runner, bench]
     steps:
       - uses: actions/download-artifact@v8
         with:

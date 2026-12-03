@@ -2,7 +2,7 @@
 # Secrets are never read from this file: compose passes them from .env as env vars.
 
 listen = "0.0.0.0:8787"
-# The backend-data volume: workspaces, memory and the embedding model.
+# The backend-data volume: local fallback data directory (runs go to `runner`, memory to `context`).
 data_dir = "/data"
 # The dashboard build baked into the image (crates/backend/Dockerfile), served at /.
 dashboard_dir = "/dashboard"
@@ -10,6 +10,7 @@ dashboard_dir = "/dashboard"
 [agent]
 model = "claude-opus-5-5"
 max_turns = 30
+runner_url = "http://runner:8791"
 
 [storage]
 # Catalog, tables, objects and accounts all in RustFS (no local database on the data volume).
@@ -37,7 +38,9 @@ enabled = true
 min_tokens = 1500
 
 [memory]
-# The first start downloads the embedding model (~134 MB) into /data/cache.
+# Delegated to the dedicated `valerie-context` service (embedded HelixDB v3.9.0 on RustFS +
+# Qwen3-Embedding-0.6B INT8 ONNX) so compute and storage stay decoupled.
 enabled = true
+backend = "context"
+context_url = "http://context:8789"
 recall_k = 5
-commit_interval_secs = 300

@@ -10,6 +10,53 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and valerie adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (pre-1.0: MINOR bumps may include breaking changes).
 
+## [0.6.0] - 2026-12-03
+
+### Added
+
+- `valerie-memory`:
+  - Provider-agnostic `Embedder` trait plus in-process `Qwen3OnnxEmbedder` (`qwen3` feature: pinned
+    INT8 ONNX `Qwen3-Embedding-0.6B` with SHA-256 verification, last-token EOS pooling, Matryoshka
+    dimension truncation, L2 normalization, and bounded CPU batching/token caps).
+  - Unified SDLC context graph DTOs & `ContextGraphStore` trait (`context` module: planning, coding,
+    security, testing, deployment stages, `SUPERSEDES`/`RESOLVED_BY` lifecycle transitions, exact
+    substring filtering, and lineage traversal).
+  - Thin HTTP `RemoteMemoryBackend` client (`remote` feature) and shared `wire` DTOs supporting
+    separate writer and read-only replica URLs.
+- `valerie-context` (`crates/context`):
+  - Dedicated memory & unified SDLC context service decoupling storage/indexing from
+    `valerie-backend`, running embedded HelixDB `v3.9.0` (`memory`, `disk`, or S3/RustFS with
+    bounded local NVMe hybrid caches, strong search consistency, tenant-partitioned cosine HNSW +
+    Tantivy BM25 RRF, `v3.9.0` substring indexes, and writer-fencing detection) alongside in-process
+    `Qwen3-Embedding-0.6B`.
+  - Replaces HelixDB's `helix-metrics` with a local Apache-2.0 no-op stub
+    (`crates/context/helix-metrics-noop`, with a `TODO` to evaluate a permissive observability
+    alternative) to keep the workspace strictly Apache-2.0/permissive.
+  - Supports `--mode writer` (single writer) and `--mode reader` (horizontal read-only replicas),
+    internal bearer-token auth (`VALERIE_CONTEXT_TOKEN`), Docker image (`crates/context/Dockerfile`),
+    and sample configs (`config/context.example.toml`, `deploy/context.docker.toml`).
+- `valerie-runner` (`crates/runner`):
+  - Ephemeral compute worker decoupling server-side agent execution (`git clone`, shell/test runs,
+    NDJSON event streaming, workspace cleanup on completion) from `valerie-backend`.
+- `valerie-backend`:
+  - `[memory]` now supports `backend = "context" | "keyword"` plus `context_url`,
+    `context_read_url`, and `VALERIE_CONTEXT_*` environment overrides, plus session-scoped SDLC
+    context endpoints (`/api/sessions/{id}/context/{nodes,recall,lineage}`). Legacy `[memory] dir`
+    and `commit_interval_secs` keys still load with a startup warning.
+  - `[agent] runner_url` / `VALERIE_RUNNER_URL` delegates server-side runs to `valerie-runner` via
+    `RemoteExecutor` with zero local workspaces on the backend.
+- `valerie-bench`: defaults to `--memory context` (`--context-url` / `--context-token`), plus
+  `--memory keyword` for offline local checks.
+- `deploy/docker-compose.yml`, `.github/workflows/publish.yaml`, and `justfile`: added `context`
+  and `runner` services and multi-arch GHCR images, `valerie-helix` RustFS bucket initialization,
+  `just native-context`, `just native-runner`, `just docker-context-up`, and `just test-qwen3`.
+
+### Removed
+
+- Removed `memvid-core`, the `randiapr/memvid` `[patch.crates-io]` fork, `crates/memory/src/memvid.rs`,
+  `MemoryBackendKind::Memvid`, and `just test-memvid`. `valerie-backend` and `valerie-bench` no
+  longer link ONNX Runtime (`ort`) or keep local `.mv2` files.
+
 ## [0.5.0] - 2026-12-01
 
 ### Added

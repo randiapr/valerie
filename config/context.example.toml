@@ -1,0 +1,36 @@
+# Dedicated `valerie-context` service config. Run with:
+#   valerie-context --config config/context.toml
+# S3 credentials come from standard AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY env vars
+# (or `just native-context`, which exports them from RUSTFS_* / VALERIE_S3_*).
+
+listen = "127.0.0.1:8789"
+# "writer" (exactly one per database) or "reader" (0..N horizontal read-only replicas).
+mode = "writer"
+
+[storage]
+# "memory" (ephemeral), "disk" (local directory), or "s3" (RustFS / AWS S3).
+kind = "s3"
+bucket = "valerie-helix"
+region = "us-east-1"
+endpoint = "http://localhost:9000"
+allow_http = true
+database = "valerie-context"
+
+[cache]
+# Bounded local NVMe hybrid cache used with `kind = "s3"` so HNSW hops stay off S3 round-trips.
+enabled = true
+dir = "data/context-cache"
+vector_memory_mib = 128
+slate_memory_mib = 128
+slate_disk_mib = 512
+object_store_disk_mib = 1024
+fts_memory_mib = 32
+fts_disk_mib = 256
+
+[embedding]
+# In-process Qwen3-Embedding-0.6B INT8 ONNX (downloaded & SHA-256 verified on first start).
+cache_dir = "data/context-models"
+dimension = 768
+max_tokens = 1536
+batch_size = 4
+intra_threads = 2

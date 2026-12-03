@@ -6,6 +6,7 @@
 set dotenv-load
 
 compose := "docker compose -f deploy/docker-compose.yml --env-file .env"
+compose_local := "docker compose -f deploy/docker-compose.local.yml --env-file .env"
 backend_config := "config/valerie.toml"
 locomo_commit := "3eb6f2c585f5e1699204e3c3bdf7adc5c28cb376"
 # rtk for server-side runs: the Apache-2.0 edition of this commit (tag v1.3.0). Keep in sync with
@@ -33,11 +34,12 @@ incremental-guard:
         rm -rf "$dir"
     fi
 
-# Create .env and config/valerie.toml from their examples (never overwrites)
+# Create .env, config/valerie.toml and config/context.toml from their examples (never overwrites)
 [group('setup')]
 setup:
     @test -f .env || { cp .env.example .env && echo "created .env: fill in the values"; }
     @test -f {{ backend_config }} || { cp config/valerie.example.toml {{ backend_config }} && echo "created {{ backend_config }}"; }
+    @test -f config/context.toml || { cp config/context.example.toml config/context.toml && echo "created config/context.toml"; }
 
 # Format all crates
 [group('check')]
@@ -92,12 +94,11 @@ test-rustfs:
     cargo test -p valerie-storage -- --ignored rustfs_
     cargo test -p valerie-backend --lib -- --ignored rustfs_round_trip
 
-# Downloads the 134 MB embedding model once.
-# memvid end to end: the memory crate and the backend's shared project memory
+# Downloads the ~596 MB Qwen3-Embedding-0.6B INT8 ONNX model once.
+# Qwen3-Embedding-0.6B end-to-end test in valerie-memory
 [group('check')]
-test-memvid:
-    cargo test -p valerie-memory -- --ignored
-    cargo test -p valerie-backend --test memory -- --ignored
+test-qwen3:
+    cargo test -p valerie-memory --features qwen3 -- --ignored
 
 # fmt-check, clippy and tests: the full gate
 [group('check')]
@@ -109,7 +110,7 @@ check: fmt-check clippy test
 audit *args:
     cargo audit "$@"
 
-# Dependency licenses, bans and sources (permissive licenses only, no wildcard versions, crates.io + the memvid fork; see deny.toml; requires cargo-deny: cargo install cargo-deny --locked)
+# Dependency licenses, bans and sources (permissive licenses only, no wildcard versions, crates.io + HelixDB git deps; see deny.toml; requires cargo-deny: cargo install cargo-deny --locked)
 [group('check')]
 deny:
     cargo deny check licenses bans sources
@@ -236,7 +237,7 @@ cli *args:
     cargo run -q -p valerie-cli -- "$@"
 
 # Built in the workspace like the Docker image, not with `cargo install --path`: that resolves the
-# CLI alone, so it warns that the workspace's memvid patch is unused and that rust-toolchain.toml
+# CLI alone, so it warns that workspace patches are unused and that rust-toolchain.toml
 # overrides the toolchain.
 # Install the `valerie` binary into ~/.cargo/bin (or $CARGO_INSTALL_ROOT/bin)
 [group('run')]
@@ -273,6 +274,25 @@ dashboard-serve:
 # nothing to run, so their recipe runs their tests (args are test filters / cargo flags).
 # native-rustfs replaces `just docker-rustfs-up` for a stack with no Docker at all: start it in one
 # terminal, then `just native-backend --config config/valerie.toml` in another.
+
+# valerie-context from source (embedded HelixDB v3.9.0 + Qwen3-Embedding-0.6B): `just native-context --config config/context.toml`
+[group('native')]
+[positional-arguments]
+native-context *args: incremental-guard
+    #!/usr/bin/env bash
+    set -euo pipefail
+    [[ -n "${AWS_ACCESS_KEY_ID:-}" || -z "${VALERIE_S3_ACCESS_KEY_ID:-${RUSTFS_ACCESS_KEY:-}}" ]] || export AWS_ACCESS_KEY_ID="${VALERIE_S3_ACCESS_KEY_ID:-$RUSTFS_ACCESS_KEY}"
+    [[ -n "${AWS_SECRET_ACCESS_KEY:-}" || -z "${VALERIE_S3_SECRET_ACCESS_KEY:-${RUSTFS_SECRET_KEY:-}}" ]] || export AWS_SECRET_ACCESS_KEY="${VALERIE_S3_SECRET_ACCESS_KEY:-$RUSTFS_SECRET_KEY}"
+    export AWS_VIRTUAL_HOSTED_STYLE_REQUEST="${AWS_VIRTUAL_HOSTED_STYLE_REQUEST:-false}"
+    export HELIX_TELEMETRY_LEVEL="${HELIX_TELEMETRY_LEVEL:-off}"
+    export DO_NOT_TRACK="${DO_NOT_TRACK:-1}"
+    exec cargo run -p valerie-context -- "$@"
+
+# valerie-runner from source (ephemeral compute worker for server-side runs): `just native-runner`
+[group('native')]
+[positional-arguments]
+native-runner *args: incremental-guard
+    cargo run -p valerie-runner -- "$@"
 
 # valerie-backend from source (in memory unless given a config): `just native-backend --config config/valerie.toml`
 [group('native')]
@@ -325,6 +345,7 @@ native-rustfs: _require-env incremental-guard
     done
     rc alias set valerie http://127.0.0.1:9000 "$RUSTFS_ACCESS_KEY" "$RUSTFS_SECRET_KEY" >/dev/null
     rc bucket create --ignore-existing "valerie/${VALERIE_WAREHOUSE_BUCKET:-valerie-warehouse}"
+    rc bucket create --ignore-existing "valerie/${VALERIE_HELIX_BUCKET:-valerie-helix}"
     echo 'RustFS: S3 http://localhost:9000, console http://localhost:9001 (Ctrl-C stops it)'
     wait "$pid"
 
@@ -352,22 +373,37 @@ native-storage *args: incremental-guard
 native-compression *args: incremental-guard
     cargo test -p valerie-compression "$@"
 
-# valerie-memory tests (memvid end to end is `just test-memvid`)
+# valerie-memory tests (Qwen3 ONNX end-to-end is `just test-qwen3`)
 [group('native')]
 [positional-arguments]
 native-memory *args: incremental-guard
-    cargo test -p valerie-memory "$@"
+    cargo test -p valerie-memory --features qwen3,remote "$@"
 
-# Build and start everything in Docker: RustFS, and the backend with the dashboard on :8787
+# Start everything in Docker using prebuilt GHCR images: RustFS, context (:8789), runner, and backend + dashboard (:8787)
 [group('docker')]
 docker-up: _require-env
-    {{ compose }} up -d --build
+    {{ compose }} up -d
+
+# Build from local source and start everything in Docker (deploy/docker-compose.local.yml)
+[group('docker')]
+docker-up-local: _require-env
+    {{ compose_local }} up -d --build
 
 # Accounts on the Docker backend: `just docker-users add you@example.com --name You`
 [group('docker')]
 [positional-arguments]
 docker-users *args: _require-env
     {{ compose }} run --rm backend users "$@"
+
+# Start RustFS + the dedicated `valerie-context` service in Docker (:8789) using prebuilt GHCR images
+[group('docker')]
+docker-context-up: docker-rustfs-up
+    {{ compose }} up -d context
+
+# Build from local source and start RustFS + `valerie-context` in Docker (:8789)
+[group('docker')]
+docker-context-up-local: docker-rustfs-up
+    {{ compose_local }} up -d --build context
 
 # Start only RustFS in Docker and wait for the warehouse bucket (S3 :9000, console :9001)
 [group('docker')]

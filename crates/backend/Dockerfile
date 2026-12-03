@@ -1,16 +1,15 @@
 # syntax=docker/dockerfile:1
 #
-# valerie-backend: API, model gateway, run orchestration, Iceberg storage and project memory, plus
-# the dashboard (crates/dashboard) at /. Build from the repo root, since the whole workspace is
-# needed:
+# valerie-backend: API, model gateway, run orchestration, Iceberg storage and the dashboard at /.
+# Build from the repo root, since the whole workspace is needed:
 #
 #   docker build -f crates/backend/Dockerfile -t valerie-backend .
 #   docker run --rm -p 8787:8787 valerie-backend          # in-memory storage
 #
-# The runtime is Debian slim with what server-side runs need next to the backend: `sh` (the
-# `shell` tool), `git` (runs that clone a repo) and `rtk`, which compacts their command output.
-# rtk is its Apache-2.0 edition (`--no-default-features`, without rtk's BUSL-1.1 engine), built
-# from a pinned commit. Its license ships in the image (/usr/share/licenses/rtk); see NOTICE.
+# In deploy/docker-compose.yml, server-side runs are delegated to `valerie-runner` and project
+# memory to `valerie-context`. The backend image still ships `sh`, `git` and Apache-2.0 `rtk`
+# (`--no-default-features`, without rtk's BUSL-1.1 engine) so standalone `docker run` works for
+# local server-side runs too. rtk's license ships at /usr/share/licenses/rtk; see NOTICE.
 
 ARG RUST_IMAGE=rust:1.100-trixie
 ARG RUNTIME_IMAGE=debian:trixie-slim
@@ -61,11 +60,10 @@ RUN --mount=type=cache,id=valerie-cargo-registry,target=/usr/local/cargo/registr
 FROM dashboard AS build
 WORKDIR /src
 COPY . .
-# target/ is a cache mount shared with the cli and bench images, so the binary is copied out in
-# the same step. ort downloads ONNX Runtime at build time; its download cache is kept as well.
+# target/ is a cache mount shared with the other images, so the binary is copied out in the same
+# step.
 RUN --mount=type=cache,id=valerie-cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=valerie-cargo-git,target=/usr/local/cargo/git \
-    --mount=type=cache,id=valerie-ort,target=/root/.cache/ort.pyke.io \
     --mount=type=cache,id=valerie-target,target=/src/target,sharing=locked \
     cargo build --release --locked -p valerie-backend \
  && install -D target/release/valerie-backend /out/valerie-backend
@@ -90,10 +88,11 @@ RUN --mount=type=cache,id=valerie-cargo-registry,target=/usr/local/cargo/registr
  && install -D -m 0644 LICENSE /out/licenses/rtk/LICENSE
 
 FROM ${RUNTIME_IMAGE}
-# git for repo clones (and ca-certificates for HTTPS ones); sh comes with the base image. The
-# nonroot user keeps distroless's uid/gid 65532, so existing data volumes stay writable.
+# git for repo clones (and ca-certificates for HTTPS ones), curl for /healthz checks; sh comes
+# with the base image. The nonroot user keeps distroless's uid/gid 65532, so existing data
+# volumes stay writable.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates git \
+ && apt-get install -y --no-install-recommends ca-certificates curl git \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --gid 65532 nonroot \
  && useradd --uid 65532 --gid 65532 --home-dir /home/nonroot --create-home \
@@ -112,10 +111,7 @@ listen = "0.0.0.0:8787"
 data_dir = "/data"
 dashboard_dir = "/dashboard"
 EOF
-# memvid keeps its embedding model in $XDG_CACHE_HOME: keep it on the data volume rather than
-# downloading 134 MB again for every new container.
 ENV VALERIE_CONFIG=/etc/valerie/valerie.toml \
-    XDG_CACHE_HOME=/data/cache \
     HOME=/home/nonroot
 USER 65532:65532
 EXPOSE 8787

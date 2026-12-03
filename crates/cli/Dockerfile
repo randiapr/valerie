@@ -19,8 +19,8 @@ ARG RUNTIME_IMAGE=gcr.io/distroless/cc-debian13:nonroot
 FROM ${RUST_IMAGE} AS build
 WORKDIR /src
 COPY . .
-# target/ is a cache mount shared with the backend and bench images, so the binary is copied out
-# in the same step.
+# target/ is a cache mount shared with the other images, so the binary is copied out in the same
+# step.
 RUN --mount=type=cache,id=valerie-cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=valerie-cargo-git,target=/usr/local/cargo/git \
     --mount=type=cache,id=valerie-target,target=/src/target,sharing=locked \
@@ -30,6 +30,7 @@ RUN --mount=type=cache,id=valerie-cargo-registry,target=/usr/local/cargo/registr
 RUN install -d -o 65532 -g 65532 /out/config /out/work
 
 FROM ${RUNTIME_IMAGE}
+COPY LICENSE NOTICE /usr/share/licenses/valerie/
 COPY --from=build /out/valerie /usr/local/bin/valerie
 COPY --from=build --chown=65532:65532 /out/config /home/nonroot/.config
 COPY --from=build --chown=65532:65532 /out/work /work

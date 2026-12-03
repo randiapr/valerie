@@ -11,12 +11,13 @@ use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 use valerie_backend::auth::{AuthStore, InitAdminOutcome, LoginLimiter};
 use valerie_backend::config::{
-    Config, DEFAULT_ADMIN_NAME, ENV_ADMIN_EMAIL, ENV_ADMIN_NAME, ENV_ADMIN_PASSWORD, ENV_API_TOKEN,
-    ENV_ORG_NAME, ENV_ORG_SLUG, InitAdminEnv, InitOrgEnv,
+    AgentConfig, Config, DEFAULT_ADMIN_NAME, ENV_ADMIN_EMAIL, ENV_ADMIN_NAME, ENV_ADMIN_PASSWORD,
+    ENV_API_TOKEN, ENV_ORG_NAME, ENV_ORG_SLUG, InitAdminEnv, InitOrgEnv, MemoryBackendKind,
+    MemoryConfig,
 };
 use valerie_backend::gateway::Gateway;
 use valerie_backend::memory::MemoryService;
-use valerie_backend::runner::{RigExecutor, RunManager, RunnerConfig};
+use valerie_backend::runner::{Executor, RemoteExecutor, RigExecutor, RunManager, RunnerConfig};
 use valerie_backend::state::AppState;
 use valerie_backend::storage::{self, RunStore};
 use valerie_compression::Compressor;
@@ -322,11 +323,20 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    let rtk = Rtk::detect(cfg.rtk_path.clone());
-    match rtk.version().await {
-        Some(v) => tracing::info!(version = %v, "rtk found"),
-        None => tracing::warn!("rtk not found: shell output will not be compacted"),
-    }
+    let executor: Arc<dyn Executor> = if let Some(runner_url) = cfg.agent.resolved_runner_url() {
+        tracing::info!(runner_url = %runner_url, "server-side runs delegated to decoupled valerie-runner");
+        Arc::new(
+            RemoteExecutor::new(runner_url, AgentConfig::resolved_runner_token())
+                .context("building remote runner client")?,
+        )
+    } else {
+        let rtk = Rtk::detect(cfg.rtk_path.clone());
+        match rtk.version().await {
+            Some(v) => tracing::info!(version = %v, "rtk found"),
+            None => tracing::warn!("rtk not found: shell output will not be compacted"),
+        }
+        Arc::new(RigExecutor { rtk })
+    };
 
     let (storage, store) = storage::open_parts(&cfg.storage)
         .await
@@ -338,7 +348,7 @@ async fn main() -> anyhow::Result<()> {
     );
     let runs = Arc::new(RunManager::new(
         store.clone() as Arc<dyn RunStore>,
-        Arc::new(RigExecutor { rtk }),
+        executor,
         RunnerConfig {
             data_dir,
             model: cfg.agent.model.clone(),
@@ -433,52 +443,82 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Long-term memory, loaded in the background: the first start downloads the embedding model
-/// (~134 MB), and sessions work without memory until it is ready.
+/// Long-term memory, loaded in the background so the API binds immediately; sessions work without
+/// memory until it is ready.
 fn start_memory(cfg: &Config, store: Arc<dyn RunStore>) -> anyhow::Result<Arc<MemoryService>> {
     if !cfg.memory.enabled {
         tracing::info!("long-term memory is off ([memory] enabled = false)");
         return Ok(Arc::new(MemoryService::disabled()));
     }
-    let dir = cfg.memory_dir();
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    // It holds what people said in their sessions.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-    }
-    // Records are kept in the `memories` table too; the memvid files are an index of it.
-    let memory = Arc::new(MemoryService::starting(cfg.memory.recall_k).with_store(store));
-    {
-        let memory = memory.clone();
-        tokio::spawn(async move {
-            match valerie_memory::memvid::MemvidBackend::new(&dir).await {
-                Ok(backend) => {
-                    use valerie_memory::MemoryBackend;
-                    tracing::info!(backend = %backend.describe(), dir = %dir.display(), "long-term memory ready");
-                    memory.set_ready(Arc::new(backend));
+
+    match cfg.memory.resolved_backend() {
+        MemoryBackendKind::Keyword => {
+            let backend = Arc::new(valerie_memory::keyword::KeywordBackend::new());
+            tracing::info!(backend = %valerie_memory::MemoryBackend::describe(backend.as_ref()), "long-term memory ready");
+            Ok(Arc::new(
+                MemoryService::ready(backend, cfg.memory.recall_k).with_store(store),
+            ))
+        }
+        MemoryBackendKind::Context => {
+            let write_url = cfg.memory.resolved_context_url().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "[memory] backend = \"context\" requires `context_url` or VALERIE_CONTEXT_URL"
+                )
+            })?;
+            let read_url = cfg.memory.resolved_context_read_url();
+            let token = MemoryConfig::resolved_context_token();
+            let timeout_secs = cfg.memory.context_timeout_secs;
+            let memory = Arc::new(MemoryService::starting(cfg.memory.recall_k).with_store(store));
+            let mem = memory.clone();
+            tokio::spawn(async move {
+                let remote_cfg = valerie_memory::remote::RemoteConfig {
+                    write_url: write_url.clone(),
+                    read_url: read_url.clone(),
+                    token,
+                    timeout_secs,
+                };
+                // Retry briefly on startup while `valerie-context` finishes loading Qwen3 ONNX.
+                let mut last_err = None;
+                for attempt in 1..=12 {
+                    match valerie_memory::remote::RemoteMemoryBackend::connect(remote_cfg.clone())
+                        .await
+                    {
+                        Ok(backend) => {
+                            use valerie_memory::MemoryBackend;
+                            tracing::info!(
+                                backend = %backend.describe(),
+                                write_url = %write_url,
+                                read_url = read_url.as_deref().unwrap_or(&write_url),
+                                "long-term memory ready (decoupled valerie-context)"
+                            );
+                            let backend = Arc::new(backend);
+                            mem.set_context_graph(backend.clone());
+                            mem.set_ready(backend);
+                            return;
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                attempt,
+                                write_url = %write_url,
+                                error = %e,
+                                "waiting for valerie-context"
+                            );
+                            last_err = Some(e);
+                            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        }
+                    }
                 }
-                Err(e) => {
-                    tracing::error!(error = %e, "long-term memory failed to start; sessions run without it");
-                    memory.set_failed(e.to_string());
+                if let Some(e) = last_err {
+                    tracing::error!(
+                        error = %e,
+                        "long-term memory failed to connect to valerie-context; sessions run without it"
+                    );
+                    mem.set_failed(e.to_string());
                 }
-            }
-        });
+            });
+            Ok(memory)
+        }
     }
-    {
-        let memory = memory.clone();
-        let every = std::time::Duration::from_secs(cfg.memory.commit_interval_secs.max(10));
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(every);
-            tick.tick().await;
-            loop {
-                tick.tick().await;
-                memory.commit_all().await;
-            }
-        });
-    }
-    Ok(memory)
 }
 
 async fn shutdown_signal() {

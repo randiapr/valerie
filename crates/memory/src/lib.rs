@@ -8,19 +8,24 @@
 //! [`MemoryBackend`] opens or creates namespaces; a [`MemoryStore`] is one of them.
 //!
 //! Backends:
-//! - [`memvid`] (feature `memvid`, default): memvid-core, local embeddings, no server.
-//! - [`keyword`]: in memory, word overlap only. For tests that shouldn't need the model.
+//! - [`remote`] (feature `remote`): HTTP client for the dedicated `valerie-context` service
+//!   (embedded HelixDB v3.9.0 + local Qwen3-Embedding-0.6B).
+//! - [`keyword`]: in memory, word overlap only. For lightweight dev and tests without a context service.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 
+pub mod context;
+pub mod embed;
 pub mod keyword;
-#[cfg(feature = "memvid")]
-pub mod memvid;
+#[cfg(feature = "remote")]
+pub mod remote;
+pub mod wire;
 
 /// One thing to remember.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemoryRecord {
     /// Caller-chosen id, unique within the namespace. Recall returns it, so callers can map
     /// hits back to their own source records.
@@ -31,7 +36,8 @@ pub struct MemoryRecord {
     pub timestamp: Option<i64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RecallMode {
     /// Keyword (BM25-style) retrieval only.
     Lexical,
@@ -67,25 +73,27 @@ impl std::fmt::Display for RecallMode {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecallQuery {
     pub text: String,
     /// Maximum number of hits.
     pub k: usize,
+    #[serde(default)]
     pub mode: RecallMode,
 }
 
 /// What a recall returned.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Recall {
     /// Best first.
     pub hits: Vec<RecallHit>,
     /// Set when the backend could not run the requested mode and answered another way
     /// (e.g. semantic-only), so benchmarks can count and report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecallHit {
     /// The [`MemoryRecord::id`] this hit came from.
     pub id: String,
@@ -130,7 +138,7 @@ pub trait MemoryStore: Send + Sync {
 /// Opens and creates namespaces.
 #[async_trait]
 pub trait MemoryBackend: Send + Sync {
-    /// Recorded with benchmark results, e.g. `memvid-core 2.0.140 + bge-small-en-v1.5`.
+    /// Recorded with benchmark results, e.g. `helix-db v3.9.0 embedded (writer) + qwen3-embedding-0.6b-int8 (768d)`.
     fn describe(&self) -> String;
     /// An existing namespace whose last build was committed, if there is one.
     async fn open(&self, namespace: &str) -> Result<Option<Arc<dyn MemoryStore>>>;

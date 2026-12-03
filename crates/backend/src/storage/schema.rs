@@ -84,7 +84,7 @@ pub const RTK_SAVINGS: TableDef = TableDef {
     },
 };
 
-/// Long-term project memory records: the source of truth the memvid index is rebuilt from.
+/// Long-term project memory records: the source of truth the search index is rebuilt from.
 pub const MEMORIES: TableDef = TableDef {
     name: "memories",
     ts_field_id: 3,

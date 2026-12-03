@@ -1,16 +1,22 @@
-# valerie in Docker: RustFS (S3-compatible object store) + a one-shot job that creates the Iceberg
-# warehouse bucket, and the backend (API, model gateway with its compression engine, and the
-# dashboard at /). The LoCoMo bench is an on-demand `run` service behind a profile, so `up` leaves
-# it out. Images are built with the repo root as context, from crates/<crate>/Dockerfile.
+# valerie in Docker (decoupled compute and storage, prebuilt GHCR images):
+#   - rustfs + rustfs-init: S3-compatible object store and one-shot bucket init (Iceberg + HelixDB)
+#   - context: dedicated `valerie-context` service (embedded HelixDB v3.9.0 + Qwen3-Embedding-0.6B)
+#   - runner: ephemeral `valerie-runner` compute worker for server-side runs (sh, git, Apache-2.0 rtk)
+#   - backend: API, model gateway with compression engine, Iceberg/auth storage client, dashboard at /
+#   - bench (profile `bench`): on-demand LoCoMo retrieval/QA benchmark against `context`
+#
+# Pulls multi-arch images from ghcr.io/randiapr/valerie-* (override tag with VALERIE_IMAGE_TAG,
+# default `latest`). To build from local source instead, use deploy/docker-compose.local.yml.
 # The CLI isn't here: run `valerie` on your machine with VALERIE_BACKEND_URL=http://localhost:8787.
 #
 #   cp .env.example .env   # then set the RUSTFS_* / VALERIE_S3_* values
-#   docker compose -f deploy/docker-compose.yml --env-file .env up -d --build            # `just docker-up`
+#   docker compose -f deploy/docker-compose.yml --env-file .env up -d
 #   docker compose -f deploy/docker-compose.yml --env-file .env up -d rustfs rustfs-init  # storage only, `just docker-rustfs-up`
 #   docker compose -f deploy/docker-compose.yml --env-file .env run --rm backend users add you@example.com --name You
 #   docker compose -f deploy/docker-compose.yml --env-file .env run --rm bench locomo --retrieval-only
 #
 # S3 API: http://localhost:9000   Console: http://localhost:9001
+# Context service: http://localhost:8789
 # Backend and dashboard: http://localhost:8787
 name: valerie
 
@@ -37,7 +43,7 @@ services:
       retries: 20
     restart: unless-stopped
 
-  # Iceberg never creates buckets, so make the warehouse bucket once RustFS is healthy.
+  # Iceberg and HelixDB never create buckets, so make both buckets once RustFS is healthy.
   rustfs-init:
     image: rustfs/rc:latest
     depends_on:
@@ -47,24 +53,78 @@ services:
       ACCESS_KEY: ${RUSTFS_ACCESS_KEY}
       SECRET_KEY: ${RUSTFS_SECRET_KEY}
       BUCKET: ${VALERIE_WAREHOUSE_BUCKET:-valerie-warehouse}
+      HELIX_BUCKET: ${VALERIE_HELIX_BUCKET:-valerie-helix}
     # The rc image ships only `rc` (an mc-style client), no AWS CLI.
     entrypoint: ["/bin/sh", "-c"]
     command:
       - >
         rc alias set local http://rustfs:9000 "$$ACCESS_KEY" "$$SECRET_KEY" >/dev/null
         && rc bucket create --ignore-existing "local/$$BUCKET"
+        && rc bucket create --ignore-existing "local/$$HELIX_BUCKET"
     restart: "no"
 
-  # API, model gateway (it compresses tool output itself, originals on RustFS), storage, project
-  # memory and the dashboard, with sh, git and rtk (Apache-2.0 edition) for server-side runs. The
-  # image has no curl for a healthcheck; the backend logs `listening` once it serves.
-  backend:
-    build:
-      context: ..
-      dockerfile: crates/backend/Dockerfile
+  # Dedicated context & memory service: embedded HelixDB v3.9.0 (SlateDB on RustFS + bounded
+  # local NVMe hybrid cache) + in-process Qwen3-Embedding-0.6B INT8 ONNX.
+  context:
+    image: ghcr.io/randiapr/valerie-context:${VALERIE_IMAGE_TAG:-latest}
     depends_on:
       rustfs-init:
         condition: service_completed_successfully
+    command: ["--config", "/etc/valerie/context.toml"]
+    ports:
+      - "8789:8789"
+    environment:
+      AWS_ACCESS_KEY_ID: ${VALERIE_S3_ACCESS_KEY_ID:-${RUSTFS_ACCESS_KEY}}
+      AWS_SECRET_ACCESS_KEY: ${VALERIE_S3_SECRET_ACCESS_KEY:-${RUSTFS_SECRET_KEY}}
+      AWS_VIRTUAL_HOSTED_STYLE_REQUEST: "false"
+      VALERIE_CONTEXT_TOKEN: ${VALERIE_CONTEXT_TOKEN:-}
+      HELIX_TELEMETRY_LEVEL: "off"
+      DO_NOT_TRACK: "1"
+      RUST_LOG: ${RUST_LOG:-valerie_context=info,valerie_memory=info}
+    volumes:
+      - context-cache:/var/cache/valerie-context
+      - context-models:/var/lib/valerie-context/models
+      - ./context.docker.toml:/etc/valerie/context.toml:ro
+    # HelixDB's foyer hybrid disk caches open many region files (>1024 default soft limit).
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8789/readyz || exit 1"]
+      interval: 5s
+      timeout: 3s
+      start_period: 120s
+      retries: 60
+    restart: unless-stopped
+
+  # Ephemeral compute worker for decoupled server-side agent execution (no durable storage).
+  runner:
+    image: ghcr.io/randiapr/valerie-runner:${VALERIE_IMAGE_TAG:-latest}
+    environment:
+      VALERIE_RUNNER_LISTEN: "0.0.0.0:8791"
+      VALERIE_RUNNER_TOKEN: ${VALERIE_RUNNER_TOKEN:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      RUST_LOG: ${RUST_LOG:-valerie_runner=info}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8791/healthz || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  # API, model gateway (compresses tool output in-process, originals on RustFS), Iceberg/auth
+  # client and the dashboard at /. Server-side runs go to `runner` and memory goes to `context`.
+  backend:
+    image: ghcr.io/randiapr/valerie-backend:${VALERIE_IMAGE_TAG:-latest}
+    depends_on:
+      rustfs-init:
+        condition: service_completed_successfully
+      context:
+        condition: service_healthy
+      runner:
+        condition: service_healthy
     ports:
       - "8787:8787"
     environment:
@@ -72,6 +132,11 @@ services:
       # For local dev these can be the RustFS root credentials, which they default to.
       VALERIE_S3_ACCESS_KEY_ID: ${VALERIE_S3_ACCESS_KEY_ID:-${RUSTFS_ACCESS_KEY}}
       VALERIE_S3_SECRET_ACCESS_KEY: ${VALERIE_S3_SECRET_ACCESS_KEY:-${RUSTFS_SECRET_KEY}}
+      VALERIE_CONTEXT_URL: ${VALERIE_CONTEXT_URL:-http://context:8789}
+      VALERIE_CONTEXT_READ_URL: ${VALERIE_CONTEXT_READ_URL:-}
+      VALERIE_CONTEXT_TOKEN: ${VALERIE_CONTEXT_TOKEN:-}
+      VALERIE_RUNNER_URL: ${VALERIE_RUNNER_URL:-http://runner:8791}
+      VALERIE_RUNNER_TOKEN: ${VALERIE_RUNNER_TOKEN:-}
       VALERIE_API_TOKEN: ${VALERIE_API_TOKEN:-}
       VALERIE_ORG_NAME: ${VALERIE_ORG_NAME:-}
       VALERIE_ORG_SLUG: ${VALERIE_ORG_SLUG:-}
@@ -84,16 +149,21 @@ services:
     volumes:
       - backend-data:/data
       - ./valerie.docker.toml:/etc/valerie/valerie.toml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8787/healthz || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
     restart: unless-stopped
 
-  # LoCoMo on the repo's data/ (`just locomo-data` fetches the dataset). It reads the key of the
-  # `vendor/` it is given.
+  # LoCoMo on the repo's data/ (`just locomo-data` fetches the dataset), talking to `context`.
+  # It reads the key of the `vendor/` it is given.
   bench:
     profiles: ["bench"]
-    build:
-      context: ..
-      dockerfile: crates/bench/Dockerfile
+    image: ghcr.io/randiapr/valerie-bench:${VALERIE_IMAGE_TAG:-latest}
     environment:
+      VALERIE_CONTEXT_URL: ${VALERIE_CONTEXT_URL:-http://context:8789}
+      VALERIE_CONTEXT_TOKEN: ${VALERIE_CONTEXT_TOKEN:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
@@ -104,4 +174,6 @@ services:
 
 volumes:
   rustfs-data:
+  context-cache:
+  context-models:
   backend-data:
