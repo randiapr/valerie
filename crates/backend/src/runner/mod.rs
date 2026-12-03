@@ -10,6 +10,7 @@
 
 pub mod hub;
 pub mod manager;
+pub mod remote;
 pub mod sink;
 pub mod workspace;
 
@@ -17,3 +18,4 @@ pub use manager::{
     CancelOutcome, CreateRunError, Executor, IngestError, MAX_EVENT_OUTPUT, RigExecutor,
     RunManager, RunnerConfig,
 };
+pub use remote::RemoteExecutor;

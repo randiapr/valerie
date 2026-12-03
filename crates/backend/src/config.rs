@@ -23,6 +23,13 @@ pub const DEFAULT_ADMIN_NAME: &str = "Admin";
 /// Env vars for bootstrapping organization metadata on startup (idempotent).
 pub const ENV_ORG_NAME: &str = "VALERIE_ORG_NAME";
 pub const ENV_ORG_SLUG: &str = "VALERIE_ORG_SLUG";
+/// Env vars for connecting `valerie-backend` to the dedicated `valerie-context` service.
+pub const ENV_CONTEXT_URL: &str = "VALERIE_CONTEXT_URL";
+pub const ENV_CONTEXT_READ_URL: &str = "VALERIE_CONTEXT_READ_URL";
+pub const ENV_CONTEXT_TOKEN: &str = "VALERIE_CONTEXT_TOKEN";
+/// Env vars for dispatching server-side runs to a decoupled `valerie-runner` compute worker.
+pub const ENV_RUNNER_URL: &str = "VALERIE_RUNNER_URL";
+pub const ENV_RUNNER_TOKEN: &str = "VALERIE_RUNNER_TOKEN";
 
 /// Optional startup bootstrap for organization metadata, read from environment variables.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,26 +117,94 @@ pub struct Config {
     pub memory: MemoryConfig,
 }
 
+/// Which memory backend `valerie-backend` uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryBackendKind {
+    /// Dedicated `valerie-context` service (embedded HelixDB v3.9.0 + local Qwen3-Embedding-0.6B).
+    Context,
+    /// In-memory word-overlap backend (dev/testing, no embeddings or persistence).
+    Keyword,
+}
+
 /// Long-term project memory for CLI sessions.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MemoryConfig {
     pub enabled: bool,
-    /// Where namespaces (`.mv2` files) live; default `<data_dir>/memory`.
-    pub dir: Option<PathBuf>,
+    /// Backend selection. When omitted, uses `context` if `context_url` (or `VALERIE_CONTEXT_URL`)
+    /// is set, otherwise `keyword` (in-memory dev fallback).
+    pub backend: Option<MemoryBackendKind>,
+    /// Base URL of the dedicated `valerie-context` writer service (e.g. `http://context:8789`).
+    pub context_url: Option<String>,
+    /// Optional base URL of a read-only `valerie-context` replica for horizontal read scaling.
+    pub context_read_url: Option<String>,
+    /// HTTP timeout in seconds when calling `valerie-context`.
+    pub context_timeout_secs: u64,
+    /// Deprecated and ignored: the legacy local memory index directory. See [`Config::warnings`].
+    pub dir: Option<IgnoredAny>,
     /// Hits recalled before each turn.
     pub recall_k: usize,
-    /// How often pending records are committed (made searchable) while sessions run.
-    pub commit_interval_secs: u64,
+    /// Deprecated and ignored: the legacy periodic commit interval. See [`Config::warnings`].
+    pub commit_interval_secs: Option<IgnoredAny>,
 }
 
 impl Default for MemoryConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            backend: None,
+            context_url: None,
+            context_read_url: None,
+            context_timeout_secs: 60,
             dir: None,
             recall_k: 5,
-            commit_interval_secs: 300,
+            commit_interval_secs: None,
+        }
+    }
+}
+
+impl MemoryConfig {
+    pub fn resolved_context_url(&self) -> Option<String> {
+        std::env::var(ENV_CONTEXT_URL)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.context_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+    }
+
+    pub fn resolved_context_read_url(&self) -> Option<String> {
+        std::env::var(ENV_CONTEXT_READ_URL)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.context_read_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+    }
+
+    pub fn resolved_context_token() -> Option<String> {
+        std::env::var(ENV_CONTEXT_TOKEN)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    }
+
+    pub fn resolved_backend(&self) -> MemoryBackendKind {
+        if let Some(kind) = self.backend {
+            return kind;
+        }
+        if self.resolved_context_url().is_some() {
+            MemoryBackendKind::Context
+        } else {
+            MemoryBackendKind::Keyword
         }
     }
 }
@@ -142,15 +217,6 @@ pub struct AuthConfig {
     /// Deprecated and ignored: the old SQLite accounts database (`auth.db`). See
     /// [`Config::warnings`].
     pub db: Option<IgnoredAny>,
-}
-
-impl Config {
-    pub fn memory_dir(&self) -> PathBuf {
-        self.memory
-            .dir
-            .clone()
-            .unwrap_or_else(|| self.data_dir.join("memory"))
-    }
 }
 
 impl Default for Config {
@@ -210,6 +276,9 @@ pub struct AgentConfig {
     pub model: String,
     pub max_turns: usize,
     pub max_concurrent_runs: usize,
+    /// Optional URL of a decoupled `valerie-runner` compute worker (e.g. `http://runner:8791`).
+    /// When unset (and `VALERIE_RUNNER_URL` is unset), server-side runs execute locally.
+    pub runner_url: Option<String>,
 }
 
 impl Default for AgentConfig {
@@ -218,7 +287,29 @@ impl Default for AgentConfig {
             model: valerie_core::DEFAULT_MODEL.to_owned(),
             max_turns: 30,
             max_concurrent_runs: 4,
+            runner_url: None,
         }
+    }
+}
+
+impl AgentConfig {
+    pub fn resolved_runner_url(&self) -> Option<String> {
+        std::env::var(ENV_RUNNER_URL)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.runner_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+    }
+
+    pub fn resolved_runner_token() -> Option<String> {
+        std::env::var(ENV_RUNNER_TOKEN)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
     }
 }
 
@@ -250,6 +341,13 @@ impl Config {
                 "[auth] db is ignored: accounts no longer use SQLite, they live under \
                  <warehouse>/auth/ on S3 (RustFS) or in memory with `catalog = \"memory\"`. \
                  Remove `db`; the old auth.db file is not used"
+                    .to_owned(),
+            );
+        }
+        if self.memory.dir.is_some() || self.memory.commit_interval_secs.is_some() {
+            out.push(
+                "[memory] dir and commit_interval_secs are ignored: project memory is now served \
+                 by `valerie-context` (`backend = \"context\"` + `context_url`); remove them"
                     .to_owned(),
             );
         }

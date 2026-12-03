@@ -11,7 +11,6 @@ allow = [
     "0BSD",
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
-    "BSD-1-Clause",
     "BSD-2-Clause",
     "BSD-3-Clause",
     "BSL-1.0",
@@ -26,19 +25,48 @@ allow = [
     "Zlib",
 ]
 
+# Five internal workspace sub-crates of `HelixDB/helix-db` v3.9.0 omit `license = "Apache-2.0"` in
+# their individual Cargo.toml files even though the repository root `LICENSE` is Apache-2.0.
+[[licenses.clarify]]
+crate = "db@0.1.0"
+expression = "Apache-2.0"
+license-files = []
+
+[[licenses.clarify]]
+crate = "helix-cypher@0.1.0"
+expression = "Apache-2.0"
+license-files = []
+
+[[licenses.clarify]]
+crate = "helix-grep@0.1.0"
+expression = "Apache-2.0"
+license-files = []
+
+[[licenses.clarify]]
+crate = "helix-planner@0.1.0"
+expression = "Apache-2.0"
+license-files = []
+
+[[licenses.clarify]]
+crate = "helix-value-semantics@0.1.0"
+expression = "Apache-2.0"
+license-files = []
+
 [bans]
 # A `*` version requirement accepts any release, including a malicious one.
 wildcards = "deny"
 # Workspace crates depend on each other by path, which is not a wildcard.
 allow-wildcard-paths = true
-# The dependency tree is large (datafusion, iceberg, memvid) and duplicates are not ours to fix.
+# The dependency tree is large (datafusion, iceberg, helix-db) and duplicates are not ours to fix.
 multiple-versions = "allow"
 
 [sources]
-# Everything comes from crates.io, except memvid-core, which the workspace patches to the fork in
-# Cargo.toml's [patch.crates-io] (see AGENTS.md). Any other git or alternate-registry dependency
-# must be a deliberate change to this file; drop the fork here when the patch goes.
+# Everything comes from crates.io, except `helix-db` v3.9.0 (`embedded` feature is not published
+# to crates.io) + its `slatedb` fork, isolated inside the dedicated `crates/context` service.
 unknown-git = "deny"
 unknown-registry = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = ["https://github.com/randiapr/memvid.git"]
+allow-git = [
+    "https://github.com/HelixDB/helix-db.git",
+    "https://github.com/HelixDB/slatedb.git",
+]

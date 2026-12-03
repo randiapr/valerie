@@ -35,8 +35,10 @@ enum Command {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum Backend {
-    /// memvid-core with local bge-small embeddings.
-    Memvid,
+    /// Dedicated `valerie-context` service (embedded HelixDB v3.9.0 + Qwen3-Embedding-0.6B).
+    Context,
+    /// In-memory word-overlap backend (no external service or embeddings; for quick local checks).
+    Keyword,
 }
 
 #[derive(Debug, clap::Args)]
@@ -54,7 +56,7 @@ struct LocomoArgs {
     /// What the memory indexes (rag only).
     #[arg(long, value_enum, default_value_t = Source::Dialog)]
     source: Source,
-    #[arg(long, value_enum, default_value_t = Backend::Memvid)]
+    #[arg(long, value_enum, default_value_t = Backend::Context)]
     memory: Backend,
     /// lexical, semantic or hybrid.
     #[arg(long, default_value_t = RecallMode::Hybrid)]
@@ -62,9 +64,16 @@ struct LocomoArgs {
     /// Items retrieved per question (the original's default is 5).
     #[arg(long, default_value_t = 5)]
     top_k: usize,
-    /// Where memory namespaces are kept; reused across runs.
-    #[arg(long, default_value = "data/locomo/memory")]
-    memory_dir: PathBuf,
+    /// Base URL of `valerie-context` when `--memory context` is selected.
+    #[arg(
+        long,
+        env = "VALERIE_CONTEXT_URL",
+        default_value = "http://127.0.0.1:8789"
+    )]
+    context_url: String,
+    /// Optional bearer token for `valerie-context`.
+    #[arg(long, env = "VALERIE_CONTEXT_TOKEN")]
+    context_token: Option<String>,
     /// Rebuild memory even if a committed build exists.
     #[arg(long)]
     rebuild_memory: bool,
@@ -126,8 +135,7 @@ impl LocomoArgs {
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            EnvFilter::try_from_env("VALERIE_LOG")
-                .unwrap_or_else(|_| EnvFilter::new("info,memvid_core=warn,tantivy=warn,ort=warn")),
+            EnvFilter::try_from_env("VALERIE_LOG").unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .with_writer(std::io::stderr)
         .init();
@@ -138,11 +146,18 @@ async fn main() -> anyhow::Result<()> {
     }
     let backend: Option<Arc<dyn MemoryBackend>> = match (args.context, args.memory) {
         (ContextMode::Full, _) => None,
-        (ContextMode::Rag, Backend::Memvid) => Some(Arc::new(
-            valerie_memory::memvid::MemvidBackend::new(&args.memory_dir)
-                .await
-                .context("opening memvid memory")?,
-        )),
+        (ContextMode::Rag, Backend::Keyword) => {
+            Some(Arc::new(valerie_memory::keyword::KeywordBackend::new()))
+        }
+        (ContextMode::Rag, Backend::Context) => {
+            let mut cfg = valerie_memory::remote::RemoteConfig::new(args.context_url.clone());
+            cfg.token = args.context_token.clone();
+            Some(Arc::new(
+                valerie_memory::remote::RemoteMemoryBackend::connect(cfg)
+                    .await
+                    .context("connecting to valerie-context")?,
+            ))
+        }
     };
     let out = args
         .out

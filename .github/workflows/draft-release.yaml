@@ -64,7 +64,7 @@ jobs:
             echo
             echo "## Artifacts"
             echo
-            echo "- Images: \`ghcr.io/$owner/valerie-backend:$version\`, \`ghcr.io/$owner/valerie-bench:$version\` (\`linux/amd64\`, \`linux/arm64\`)"
+            echo "- Images: \`ghcr.io/$owner/valerie-backend:$version\`, \`ghcr.io/$owner/valerie-context:$version\`, \`ghcr.io/$owner/valerie-runner:$version\`, \`ghcr.io/$owner/valerie-bench:$version\` (\`linux/amd64\`, \`linux/arm64\`)"
             echo "- CLI: \`valerie\` archives for Linux x86_64, Windows x86_64 and macOS arm64 (each with \`.sha256\`), attached when this release is published"
             echo
             echo "**Full changelog**: ${{ github.server_url }}/${{ github.repository }}/compare/${LAST_RELEASE}...${NEXT_VERSION}"

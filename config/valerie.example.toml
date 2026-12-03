@@ -10,6 +10,8 @@ dashboard_dir = "crates/dashboard/dist"
 [agent]
 model = "claude-opus-5-5"
 max_turns = 30
+# Uncomment (or set VALERIE_RUNNER_URL) to delegate server-side runs to `valerie-runner`.
+# runner_url = "http://127.0.0.1:8791"
 
 [storage]
 # "memory" keeps everything in-process (lost on restart).
@@ -52,10 +54,11 @@ min_tokens = 1500
 # `tokens list|revoke`.
 
 [memory]
-# Long-term project memory for CLI sessions (memvid). One memory per git project, shared by
-# everyone who works on it here; folders without a git origin get a memory private to the user.
-# The first start downloads the embedding model (~134 MB).
+# Long-term project memory for CLI sessions, delegated to the dedicated `valerie-context` service
+# (embedded HelixDB v3.9.0 + Qwen3-Embedding-0.6B ONNX). Omit `context_url` (or set
+# `backend = "keyword"`) for an in-memory keyword fallback in local dev.
 enabled = true
-# dir = "data/memory"
+backend = "context"
+context_url = "http://127.0.0.1:8789"
+# context_read_url = "http://127.0.0.1:8790"
 recall_k = 5
-commit_interval_secs = 300

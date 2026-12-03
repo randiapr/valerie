@@ -1,6 +1,6 @@
 [package]
 name = "valerie-memory"
-description = "valerie long-term memory: one MemoryStore trait, swappable backends (memvid first)"
+description = "valerie long-term memory: one MemoryStore trait, Qwen3-Embedding-0.6B ONNX and remote valerie-context client"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,10 +8,11 @@ license.workspace = true
 publish = false
 
 [features]
-default = ["memvid"]
-# memvid-core: one .mv2 file per namespace, tantivy BM25 + HNSW over local BGE-small
-# embeddings (ONNX Runtime, downloaded at build time by `ort`).
-memvid = ["dep:memvid-core", "dep:reqwest", "dep:sha2", "dep:futures"]
+default = []
+# Local Qwen3-Embedding-0.6B INT8 ONNX embedder (ort + tokenizers), used by `valerie-context`.
+qwen3 = ["dep:ort", "dep:tokenizers", "dep:reqwest", "dep:sha2", "dep:futures"]
+# Thin HTTP client for the dedicated `valerie-context` service (no ort/helix-db deps).
+remote = ["dep:reqwest"]
 
 [dependencies]
 async-trait.workspace = true
@@ -20,8 +21,9 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-memvid-core = { version = "=2.0.140", default-features = false, features = ["lex", "vec", "simd"], optional = true }
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "stream"], optional = true }
+ort = { version = "=2.0.0-rc.10", optional = true }
+tokenizers = { version = "0.22.2", default-features = false, features = ["onig"], optional = true }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "json", "query", "stream"], optional = true }
 sha2 = { version = "0.10.9", optional = true }
 futures = { workspace = true, optional = true }
 

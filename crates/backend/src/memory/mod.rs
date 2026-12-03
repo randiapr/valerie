@@ -1,7 +1,7 @@
 // Copyright 2026 Randi Apriansyah
 // SPDX-License-Identifier: Apache-2.0
 
-//! Long-term project memory for CLI sessions (`valerie-memory`, memvid by default).
+//! Long-term project memory for CLI sessions (`valerie-memory`, backed by `valerie-context`).
 //!
 //! - **Namespaces come from the session, never from a request.** A session's `repo` is its
 //!   project: a git [`project_key`](valerie_types::project_key) gives `p-<hash>`, shared by
@@ -9,15 +9,11 @@
 //!   folder>`, private to the user.
 //! - Turns are stored verbatim (secrets masked, see [`mask`]) as LoCoMo-style dialog lines,
 //!   `Alice said, "…"` and `Valerie said, "…"`, so a shared memory says who said what.
-//! - **Iceberg is the source of truth; memvid is an index.** Every stored record is also
-//!   appended to the `memories` table. The first time a namespace is opened in this process,
+//! - **Iceberg is the source of truth; the memory service is an index.** Every stored record is
+//!   also appended to the `memories` table. The first time a namespace is opened in this process,
 //!   its index is rebuilt from that table when the index is missing, unusable (another format
-//!   or model) or behind (fewer records, e.g. after a crash between commits). An index ahead of
-//!   the table is kept: with the in-memory catalog the table starts empty on every restart.
-//! - Writes become searchable at commit. memvid rebuilds its indexes on commit, so commits are
-//!   batched: when a session finishes, every [`MemoryConfig::commit_interval_secs`] while
-//!   anything is pending, and at shutdown.
-//! - memvid allows one writer per file, so one backend process serves a memory directory.
+//!   or model) or behind (fewer records). An index ahead of the table is kept: with the in-memory
+//!   catalog the table starts empty on every restart.
 
 pub mod mask;
 
@@ -25,6 +21,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 
 use jiff::Timestamp;
+use valerie_memory::context::{
+    ContextGraphStore, ContextNodeInput, ContextRecallRequest, ContextRecallResponse,
+    LineageResponse,
+};
 use valerie_memory::{
     MemoryBackend, MemoryError, MemoryRecord, MemoryStore, RecallMode, RecallQuery,
 };
@@ -83,8 +83,10 @@ enum Backend {
 
 pub struct MemoryService {
     backend: RwLock<Backend>,
+    /// Optional SDLC context graph handle (enabled when backed by `valerie-context`).
+    graph: RwLock<Option<Arc<dyn ContextGraphStore>>>,
     /// Open stores by namespace. A tokio mutex: opening one awaits, and two sessions of one
-    /// project must not open the same file twice (memvid locks it).
+    /// project must not open the same namespace twice concurrently.
     stores: tokio::sync::Mutex<HashMap<String, Arc<dyn MemoryStore>>>,
     /// Namespaces with records not yet committed.
     dirty: Mutex<HashSet<String>>,
@@ -151,6 +153,7 @@ impl MemoryService {
     fn with(backend: Backend, recall_k: usize) -> Self {
         Self {
             backend: RwLock::new(backend),
+            graph: RwLock::new(None),
             stores: tokio::sync::Mutex::new(HashMap::new()),
             dirty: Mutex::new(HashSet::new()),
             recall_k: recall_k.clamp(1, MAX_RECALL_K),
@@ -179,6 +182,55 @@ impl MemoryService {
 
     pub fn set_ready(&self, backend: Arc<dyn MemoryBackend>) {
         *self.backend.write().unwrap_or_else(|e| e.into_inner()) = Backend::Ready(backend);
+    }
+
+    pub fn set_context_graph(&self, graph: Arc<dyn ContextGraphStore>) {
+        *self.graph.write().unwrap_or_else(|e| e.into_inner()) = Some(graph);
+    }
+
+    fn context_graph(&self) -> Result<Arc<dyn ContextGraphStore>, MemoryServiceError> {
+        self.graph
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| {
+                MemoryServiceError::Unavailable(
+                    "SDLC context graph requires the dedicated `valerie-context` backend".into(),
+                )
+            })
+    }
+
+    pub async fn upsert_context_nodes(
+        &self,
+        scope: &Scope,
+        mut nodes: Vec<ContextNodeInput>,
+    ) -> Result<(), MemoryServiceError> {
+        let graph = self.context_graph()?;
+        for node in &mut nodes {
+            node.title = clip(&mask::mask(node.title.trim()), MAX_FACT_CHARS);
+            node.content = clip(&mask::mask(node.content.trim()), MAX_TURN_CHARS);
+        }
+        Ok(graph.upsert_nodes(&scope.namespace, nodes).await?)
+    }
+
+    pub async fn recall_context(
+        &self,
+        scope: &Scope,
+        mut request: ContextRecallRequest,
+    ) -> Result<ContextRecallResponse, MemoryServiceError> {
+        let graph = self.context_graph()?;
+        request.query = clip(request.query.trim(), MAX_QUERY_CHARS);
+        request.k = request.k.clamp(1, MAX_RECALL_K);
+        Ok(graph.recall_context(&scope.namespace, request).await?)
+    }
+
+    pub async fn context_lineage(
+        &self,
+        scope: &Scope,
+        node_id: &str,
+    ) -> Result<Option<LineageResponse>, MemoryServiceError> {
+        let graph = self.context_graph()?;
+        Ok(graph.lineage(&scope.namespace, node_id).await?)
     }
 
     pub fn set_failed(&self, why: String) {
@@ -239,7 +291,7 @@ impl MemoryService {
                     }
                     index
                 } else {
-                    // Release the index (memvid holds a lock on its file) before replacing it.
+                    // Drop the old handle before rebuilding the namespace.
                     drop(index);
                     self.rebuild(backend.as_ref(), namespace, "behind").await?
                 }

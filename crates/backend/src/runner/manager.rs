@@ -28,9 +28,15 @@ use super::sink::RunSink;
 use super::workspace::{prepare, validate_repo, workspace_dir};
 use crate::storage::{EventRecord, RtkSavingsRecord, RunRecord, RunStore, UsageRecord};
 
-/// What actually runs the agent. [`RigExecutor`] in production; tests substitute a fake.
+/// What actually runs the agent. [`RigExecutor`] (local) or [`super::RemoteExecutor`] (decoupled
+/// `valerie-runner` compute worker) in production; tests substitute a fake.
 #[async_trait]
 pub trait Executor: Send + Sync + 'static {
+    /// True when this executor prepares its own ephemeral workspace on a remote compute worker.
+    fn is_remote(&self) -> bool {
+        false
+    }
+
     async fn execute(
         &self,
         settings: &AgentSettings,
@@ -39,6 +45,20 @@ pub trait Executor: Send + Sync + 'static {
         sink: &dyn EventSink,
         cancel: CancellationToken,
     ) -> Result<RunOutcome, AgentError>;
+
+    async fn execute_remote(
+        &self,
+        _run_id: RunId,
+        _settings: &AgentSettings,
+        _prompt: &str,
+        _repo: Option<&str>,
+        _sink: &dyn EventSink,
+        _cancel: CancellationToken,
+    ) -> Result<RunOutcome, AgentError> {
+        Err(AgentError::Run(
+            "execute_remote called on a local executor".into(),
+        ))
+    }
 }
 
 pub struct RigExecutor {
@@ -298,16 +318,33 @@ impl RunManager {
                 let _permit = permit.expect("semaphore never closes");
                 self.transition(&run, &sink, RunStatus::Running, None).await;
                 let repo = run.record.lock().unwrap_or_else(|e| e.into_inner()).repo.clone();
-                match prepare(&workspace, repo.as_deref()).await {
-                    Ok(()) => self
-                        .executor
-                        .execute(&settings, &prompt, &workspace, &sink, run.cancel.clone())
+                if self.executor.is_remote() {
+                    self.executor
+                        .execute_remote(
+                            run_id,
+                            &settings,
+                            &prompt,
+                            repo.as_deref(),
+                            &sink,
+                            run.cancel.clone(),
+                        )
                         .await
                         .map_err(|e| match e {
                             AgentError::Cancelled => None,
                             other => Some(other.to_string()),
-                        }),
-                    Err(e) => Err(Some(e.to_string())),
+                        })
+                } else {
+                    match prepare(&workspace, repo.as_deref()).await {
+                        Ok(()) => self
+                            .executor
+                            .execute(&settings, &prompt, &workspace, &sink, run.cancel.clone())
+                            .await
+                            .map_err(|e| match e {
+                                AgentError::Cancelled => None,
+                                other => Some(other.to_string()),
+                            }),
+                        Err(e) => Err(Some(e.to_string())),
+                    }
                 }
             }
             () = run.cancel.cancelled() => Err(None),

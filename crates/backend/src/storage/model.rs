@@ -114,7 +114,7 @@ pub struct RtkSavingsRecord {
 }
 
 /// One row per long-term memory record in `memories`, written when the record is stored. The
-/// memvid index of a namespace can always be rebuilt from its rows.
+/// memory index of a namespace can always be rebuilt from its rows.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MemoryRow {
     /// The memory it belongs to (`p-…` shared per project, `u-…` private).

@@ -2,9 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Long-term project memory through the real router: two users, shared and private projects,
-//! ownership, masking. `shared_project_memory` runs on the in-memory keyword backend; the
-//! ignored `shared_project_memory_on_memvid` runs the same scenario on memvid (needs the
-//! embedding model, downloaded once).
+//! ownership, masking, and rebuild from the durable `memories` Iceberg table.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -421,66 +419,6 @@ async fn memory_survives_losing_its_index() {
         Arc::new(KeywordBackend::new()),
     )
     .await;
-}
-
-#[tokio::test]
-#[ignore = "needs the memvid embedding model (downloaded once, ~134 MB)"]
-async fn memvid_memory_survives_losing_its_files_and_a_format_change() {
-    let (old, new) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let memvid = |dir: std::path::PathBuf| async move {
-        Arc::new(
-            valerie_memory::memvid::MemvidBackend::new(dir)
-                .await
-                .unwrap(),
-        ) as Arc<dyn MemoryBackend>
-    };
-    // Losing the memory directory: `new` is empty.
-    let store = survives_losing_the_index(
-        memvid(old.path().into()).await,
-        memvid(new.path().into()).await,
-    )
-    .await;
-
-    // A format change: the index in `new` (just rebuilt) is marked as written by another
-    // format. Without storage that would be refused; with it, it is rebuilt.
-    let marker = std::fs::read_dir(new.path())
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .find(|p| p.extension().is_some_and(|e| e == "complete"))
-        .expect("a committed namespace");
-    let text = std::fs::read_to_string(&marker).unwrap();
-    std::fs::write(&marker, text.replace("\"format\":2", "\"format\":1")).unwrap();
-    let backend = memvid(new.path().into()).await;
-    let ns = marker.file_stem().unwrap().to_str().unwrap().to_owned();
-    assert!(
-        backend.open_or_create(&ns).await.is_err(),
-        "the index alone refuses to discard it"
-    );
-    drop(backend);
-    let c = app_on(
-        store,
-        MemoryService::ready(memvid(new.path().into()).await, 5),
-    )
-    .await;
-    let s3 = c.session(&c.alice, Some(PROJECT)).await;
-    let (status, hits) = c
-        .recall(&c.alice, &s3, "Which port is the staging database on?")
-        .await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(
-        hits.iter().any(|h| h.contains("6543")),
-        "rebuilt after the format change: {hits:#?}"
-    );
-}
-
-#[tokio::test]
-#[ignore = "needs the memvid embedding model (downloaded once, ~134 MB)"]
-async fn shared_project_memory_on_memvid() {
-    let dir = tempfile::tempdir().unwrap();
-    let backend = valerie_memory::memvid::MemvidBackend::new(dir.path())
-        .await
-        .unwrap();
-    scenario(Arc::new(backend)).await;
 }
 
 #[tokio::test]

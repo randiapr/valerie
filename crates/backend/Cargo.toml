@@ -45,8 +45,8 @@ sha2 = "0.11.2"
 base64 = "0.23.1"
 getrandom = "0.4.3"
 rpassword = "7.5.5"
-# Long-term project memory (memvid) and masking secrets out of what it stores.
-valerie-memory = { path = "../memory" }
+# Long-term project memory (`remote` HTTP client for `valerie-context`) and masking secrets.
+valerie-memory = { workspace = true, features = ["remote"] }
 regex = "1.13.2"
 # The model gateway forwards to Anthropic / Google.
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "stream"] }

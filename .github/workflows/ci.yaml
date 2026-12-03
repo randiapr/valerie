@@ -19,7 +19,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   # Line tables keep panics and backtraces readable at a fraction of full debug info's size; the
-  # workspace (datafusion, iceberg, memvid) is large for a runner's disk.
+  # workspace (datafusion, iceberg, helix-db) is large for a runner's disk.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
@@ -49,8 +49,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       # `just clippy`'s host half and `just test`. Tests marked #[ignore] need RustFS (the
-      # `integration` job) or the memvid embedding model (`just test-memvid`, by hand); tests that
-      # need rtk skip themselves without it.
+      # `integration` job) or the Qwen3-Embedding-0.6B ONNX model (`just test-qwen3`, by hand);
+      # tests that need rtk skip themselves without it.
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
       - run: cargo test --workspace
