@@ -22,7 +22,7 @@ ARG RTK_REV=b3693b49c56ce2bf8d6529600a8a586345a6f226
 # relative /api URLs).
 FROM ${RUST_IMAGE} AS dashboard
 ARG TARGETARCH
-ARG TRUNK_VERSION=0.22.1
+ARG TRUNK_VERSION=0.22.2
 # wasm-opt from binaryen version_131, the version trunk 0.22 uses by default. Installed here
 # rather than left to trunk, whose own download gives up after 30 s; trunk uses the one on PATH.
 RUN set -eu; \

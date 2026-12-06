@@ -503,6 +503,7 @@ impl Role {
         }
         if self >= Self::Admin {
             perms.push(Permission::UsersManage);
+            perms.push(Permission::LlmManage);
         }
         perms
     }
@@ -512,7 +513,7 @@ impl Role {
             Permission::RunsRead | Permission::RunsCreate => true,
             Permission::RunsCancel => matches!(self, Self::Lead | Self::Head | Self::Admin),
             Permission::UsageRead => matches!(self, Self::Head | Self::Admin),
-            Permission::UsersManage => matches!(self, Self::Admin),
+            Permission::UsersManage | Permission::LlmManage => matches!(self, Self::Admin),
         }
     }
 }
@@ -549,6 +550,8 @@ pub enum Permission {
     UsageRead,
     #[serde(rename = "users:manage")]
     UsersManage,
+    #[serde(rename = "llm:manage")]
+    LlmManage,
 }
 
 impl Permission {
@@ -559,6 +562,7 @@ impl Permission {
             Self::RunsCancel => "runs:cancel",
             Self::UsageRead => "usage:read",
             Self::UsersManage => "users:manage",
+            Self::LlmManage => "llm:manage",
         }
     }
 }
@@ -578,6 +582,7 @@ impl FromStr for Permission {
             "runs:cancel" => Ok(Self::RunsCancel),
             "usage:read" => Ok(Self::UsageRead),
             "users:manage" => Ok(Self::UsersManage),
+            "llm:manage" => Ok(Self::LlmManage),
             other => Err(UnknownVariant(other.to_owned())),
         }
     }
@@ -807,10 +812,102 @@ pub struct LlmStatus {
     #[serde(default)]
     pub providers: Vec<String>,
     pub upstream: String,
-    /// The upstream answered its health check.
+    /// The Anthropic upstream answered its health check.
     pub upstream_ok: bool,
+    /// Configured Google Gemini upstream URL.
+    #[serde(default)]
+    pub google_upstream: String,
+    /// The Google Gemini upstream answered its health check.
+    #[serde(default)]
+    pub google_upstream_ok: bool,
     /// Whether the gateway compresses tool output in model calls (Anthropic and Gemini).
     pub compressed: bool,
+}
+
+/// Where a provider's active API key is currently sourced from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LlmKeySource {
+    #[default]
+    None,
+    Stored,
+    Env,
+}
+
+/// Health of the encrypted API key stored in `<warehouse>/settings/llm.json`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LlmStoredKeyState {
+    /// No encrypted key is stored for this provider.
+    #[default]
+    None,
+    /// Encrypted with the active primary `VALERIE_LLM_MASTER_KEY`.
+    Active,
+    /// Decrypted via `VALERIE_LLM_MASTER_KEY_PREVIOUS`; should be re-encrypted with the primary key.
+    NeedsRotation,
+    /// Ciphertext exists in storage, but `VALERIE_LLM_MASTER_KEY` is unset.
+    MasterKeyMissing,
+    /// Ciphertext exists in storage, but decryption failed (lost/wrong master key or corrupted blob).
+    DecryptFailed,
+}
+
+/// Non-secret view of one built-in LLM provider's settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmProviderSettings {
+    pub upstream: String,
+    pub key_source: LlmKeySource,
+    pub stored_key_state: LlmStoredKeyState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_key_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_key_id: Option<String>,
+    pub env_key_configured: bool,
+}
+
+/// `GET /api/llm/settings`, `PUT /api/llm/settings`, and `POST /api/llm/settings/reencrypt`
+/// response (never returns raw API keys).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmSettingsResponse {
+    pub anthropic: LlmProviderSettings,
+    pub google: LlmProviderSettings,
+    pub allowed_models: Vec<String>,
+    pub max_tokens_cap: u64,
+    pub session_idle_timeout_secs: u64,
+    pub encryption_configured: bool,
+    pub rotation_key_configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_key_id: Option<String>,
+    pub persistent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_by: Option<String>,
+}
+
+/// Explicit write-only action for a provider's stored API key.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum ApiKeyUpdate {
+    #[default]
+    Keep,
+    Set {
+        value: String,
+    },
+    Clear,
+}
+
+/// `PUT /api/llm/settings`: replaces gateway policy & upstreams and applies write-only key actions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateLlmSettingsRequest {
+    pub anthropic_upstream: String,
+    #[serde(default)]
+    pub anthropic_api_key: ApiKeyUpdate,
+    pub google_upstream: String,
+    #[serde(default)]
+    pub google_api_key: ApiKeyUpdate,
+    pub allowed_models: Vec<String>,
+    pub max_tokens_cap: u64,
+    pub session_idle_timeout_secs: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1026,7 +1123,8 @@ mod tests {
                 Permission::RunsCreate,
                 Permission::RunsCancel,
                 Permission::UsageRead,
-                Permission::UsersManage
+                Permission::UsersManage,
+                Permission::LlmManage
             ]
         );
 
@@ -1038,6 +1136,7 @@ mod tests {
                 Permission::RunsCancel,
                 Permission::UsageRead,
                 Permission::UsersManage,
+                Permission::LlmManage,
             ] {
                 assert_eq!(role.has_permission(perm), list.contains(&perm));
                 assert_eq!(perm.as_str().parse::<Permission>().unwrap(), perm);

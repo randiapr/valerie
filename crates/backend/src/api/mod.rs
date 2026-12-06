@@ -17,6 +17,9 @@
 //! | PATCH  | /api/users/{email}        | update name/role/disabled → `UserSummary` (admin only) |
 //! | POST   | /api/users/{email}/reset-password | 204; resets password & revokes tokens (admin only) |
 //! | POST   | /api/users/{email}/tokens/revoke | `RevokeTokensResponse` (admin only) |
+//! | GET    | /api/llm/settings         | `LlmSettingsResponse` (admin only, non-secret) |
+//! | PUT    | /api/llm/settings         | update gateway upstreams, keys & policy (admin only) |
+//! | POST   | /api/llm/settings/reencrypt | re-encrypt stored keys under primary master key (admin only) |
 //! | POST   | /api/sessions             | open a CLI session → `CreateSessionResponse` |
 //! | POST   | /api/sessions/{id}/finish | close it → `FinishSessionResponse` (compression savings) |
 //! | POST   | /api/sessions/{id}/heartbeat | 204 while open; 409 once closed (e.g. abandoned) |
@@ -79,6 +82,11 @@ pub fn router(state: AppState, dashboard_dir: Option<&Path>) -> Router {
         .route("/users/{email}", patch(users::update))
         .route("/users/{email}/reset-password", post(users::reset_password))
         .route("/users/{email}/tokens/revoke", post(users::revoke_tokens))
+        .route(
+            "/llm/settings",
+            get(llm::get_settings).put(llm::update_settings),
+        )
+        .route("/llm/settings/reencrypt", post(llm::reencrypt_settings))
         .route("/auth/logout", post(login::dashboard_logout))
         .layer(from_fn(auth::require_dashboard_session))
         .layer(from_fn_with_state(state.clone(), auth::require_token));

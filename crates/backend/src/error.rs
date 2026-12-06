@@ -7,6 +7,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
 use crate::auth::AuthError;
+use crate::gateway::LlmSettingsError;
 use crate::memory::MemoryServiceError;
 use crate::runner::CreateRunError;
 use crate::storage::StoreError;
@@ -35,6 +36,21 @@ pub enum AppError {
     /// Reading a stored original back failed.
     #[error(transparent)]
     Compression(valerie_compression::RetrieveError),
+    #[error(transparent)]
+    LlmSettings(LlmSettingsError),
+}
+
+impl From<LlmSettingsError> for AppError {
+    fn from(e: LlmSettingsError) -> Self {
+        match e {
+            LlmSettingsError::Invalid(msg) => Self::BadRequest(msg),
+            LlmSettingsError::MasterKeyRequired
+            | LlmSettingsError::InvalidMasterKey(_)
+            | LlmSettingsError::UndecryptableForRotation { .. } => Self::BadRequest(e.to_string()),
+            LlmSettingsError::Conflict => Self::Conflict(e.to_string()),
+            other => Self::LlmSettings(other),
+        }
+    }
 }
 
 impl From<AuthError> for AppError {
@@ -103,6 +119,10 @@ impl IntoResponse for AppError {
                 tracing::error!(error = %e, "compression storage error");
                 StatusCode::INTERNAL_SERVER_ERROR
             }
+            Self::LlmSettings(e) => {
+                tracing::error!(error = %e, "LLM settings error");
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
         };
         let message = match &self {
             // Don't leak storage internals to clients.
@@ -110,6 +130,7 @@ impl IntoResponse for AppError {
             Self::Auth(_) => "auth error".to_owned(),
             Self::Memory(_) => "memory error".to_owned(),
             Self::Compression(_) => "compression storage error".to_owned(),
+            Self::LlmSettings(_) => "LLM settings storage error".to_owned(),
             other => other.to_string(),
         };
         (status, Json(json!({ "error": message }))).into_response()

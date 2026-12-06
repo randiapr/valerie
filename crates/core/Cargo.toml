@@ -12,10 +12,10 @@ valerie-types = { workspace = true, features = ["gen"] }
 # rig-core + rig-agent rather than the `rig` umbrella: the umbrella's optional companions
 # (rig-fastembed -> fastembed -> ort =2.0.0-rc.9) go into Cargo.lock even when disabled and
 # clash with valerie-memory's ort =2.0.0-rc.10 (`qwen3` feature).
-rig-core = { version = "0.47.1", default-features = false, features = ["derive", "reqwest", "rustls"] }
-rig-agent = { version = "0.47.1", default-features = false, features = ["derive"] }
+rig-core = { version = "0.47.2", default-features = false, features = ["derive", "reqwest", "rustls"] }
+rig-agent = { version = "0.47.2", default-features = false, features = ["derive"] }
 # Conversation history for multi-turn sessions (rig-agent's memory store).
-rig-memory = "0.47.1"
+rig-memory = "0.47.2"
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true

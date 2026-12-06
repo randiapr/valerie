@@ -25,11 +25,9 @@ endpoint = "http://rustfs:9000"
 region = "us-east-1"
 path_style = true
 
-[llm]
-upstream = "https://api.anthropic.com"
-google_upstream = "https://generativelanguage.googleapis.com"
-allowed_models = ["claude-*", "gemini-*"]
-max_tokens_cap = 64000
+# Model gateway upstreams, provider API keys, allowed models, max_tokens_cap, and session idle
+# timeout are managed from the dashboard's LLM Provider admin menu (<warehouse>/settings/llm.json),
+# with API keys encrypted via VALERIE_LLM_MASTER_KEY and ANTHROPIC_API_KEY/GEMINI_API_KEY as fallback.
 
 [compression]
 # Tool output in model calls is compressed in-process; originals go to RustFS under

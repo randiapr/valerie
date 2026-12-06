@@ -123,6 +123,16 @@ pub async fn post_json<B: Serialize, T: DeserializeOwned>(
     Ok(send_json(builder, Some(body), false).await?.body)
 }
 
+pub async fn put_json<B: Serialize, T: DeserializeOwned>(
+    path: &str,
+    payload: &B,
+) -> Result<T, ApiError> {
+    let body = serde_json::to_string(payload).map_err(|e| ApiError::Decode(e.to_string()))?;
+    let token = storage::load_token();
+    let builder = attach_headers(Request::put(path), Some(&token), true);
+    Ok(send_json(builder, Some(body), false).await?.body)
+}
+
 pub async fn patch_json_with_csrf<B: Serialize, T: DeserializeOwned>(
     path: &str,
     payload: &B,

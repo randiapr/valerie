@@ -4,6 +4,7 @@
 //! Feature-first MVVM modules grouped by dashboard screen.
 
 pub mod auth;
+pub mod llm_provider;
 pub mod run;
 pub mod runs;
 pub mod setup;

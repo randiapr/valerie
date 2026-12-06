@@ -25,16 +25,14 @@ flush_interval_secs = 10
 
 [storage.s3]
 endpoint = "http://localhost:9000"
-region = "us-east-1"
+region = "ap-southeast-3"
 path_style = true
 
-[llm]
-# The model gateway CLI sessions call. Anthropic calls go to `upstream`, Gemini calls to
-# `google_upstream`; the keys come from ANTHROPIC_API_KEY and GEMINI_API_KEY, never from this file.
-upstream = "https://api.anthropic.com"
-google_upstream = "https://generativelanguage.googleapis.com"
-allowed_models = ["claude-*", "gemini-*"]
-max_tokens_cap = 64000
+# Model gateway upstreams, provider API keys, allowed models, max_tokens_cap, and session idle
+# timeout are managed from the dashboard's LLM Provider admin menu and persisted under
+# <warehouse>/settings/llm.json (or in memory when [storage] catalog = "memory"). Set
+# VALERIE_LLM_MASTER_KEY in .env to encrypt saved API keys at rest; ANTHROPIC_API_KEY and
+# GEMINI_API_KEY remain supported as env fallbacks (and for server-side runs).
 
 [compression]
 # The gateway compresses tool output in every model call (Anthropic and Gemini) before it goes

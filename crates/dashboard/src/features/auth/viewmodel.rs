@@ -415,6 +415,15 @@ pub fn build_nav_items(profile: &UserProfile, current_path: &str) -> Vec<NavItem
             active,
         });
     }
+    if profile.has_permission(Permission::LlmManage) {
+        let active =
+            current_path == "/llm-providers" || current_path.starts_with("/llm-providers/");
+        items.push(NavItem {
+            href: "/llm-providers",
+            label: "LLM Provider",
+            active,
+        });
+    }
     items
 }
 
@@ -504,10 +513,16 @@ mod tests {
         assert!(h_items[1].active);
 
         let a_items = build_nav_items(&admin, "/users");
-        assert_eq!(a_items.len(), 3);
+        assert_eq!(a_items.len(), 4);
         assert_eq!(a_items[2].href, "/users");
         assert_eq!(a_items[2].label, "Users");
         assert!(a_items[2].active);
+        assert_eq!(a_items[3].href, "/llm-providers");
+        assert_eq!(a_items[3].label, "LLM Provider");
+        assert!(!a_items[3].active);
+
+        let llm_items = build_nav_items(&admin, "/llm-providers");
+        assert!(llm_items[3].active);
     }
 
     #[test]
