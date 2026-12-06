@@ -30,6 +30,9 @@ pub const ENV_CONTEXT_TOKEN: &str = "VALERIE_CONTEXT_TOKEN";
 /// Env vars for dispatching server-side runs to a decoupled `valerie-runner` compute worker.
 pub const ENV_RUNNER_URL: &str = "VALERIE_RUNNER_URL";
 pub const ENV_RUNNER_TOKEN: &str = "VALERIE_RUNNER_TOKEN";
+/// Env vars for encrypting admin-managed LLM provider API keys stored under `<warehouse>/settings/llm.json`.
+pub const ENV_LLM_MASTER_KEY: &str = "VALERIE_LLM_MASTER_KEY";
+pub const ENV_LLM_MASTER_KEY_PREVIOUS: &str = "VALERIE_LLM_MASTER_KEY_PREVIOUS";
 
 /// Optional startup bootstrap for organization metadata, read from environment variables.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,7 +113,6 @@ pub struct Config {
     pub rtk_path: Option<PathBuf>,
     pub agent: AgentConfig,
     pub storage: StorageConfig,
-    pub llm: LlmConfig,
     /// The compression engine the gateway runs on tool output in model calls.
     pub compression: CompressionConfig,
     pub auth: AuthConfig,
@@ -228,44 +230,9 @@ impl Default for Config {
             rtk_path: None,
             agent: AgentConfig::default(),
             storage: StorageConfig::default(),
-            llm: LlmConfig::default(),
             compression: CompressionConfig::default(),
             auth: AuthConfig::default(),
             memory: MemoryConfig::default(),
-        }
-    }
-}
-
-/// The model gateway CLI sessions call (`/llm/...`). The provider keys come from
-/// `ANTHROPIC_API_KEY` / `GEMINI_API_KEY`, never from this file.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct LlmConfig {
-    /// Where Anthropic Messages calls go (`https://api.anthropic.com`, or a test double).
-    pub upstream: String,
-    /// Where Gemini (`gemini-*`) calls go.
-    pub google_upstream: String,
-    /// Model ids sessions may use; a trailing `*` matches a prefix.
-    pub allowed_models: Vec<String>,
-    /// Largest `max_tokens` a call may ask for.
-    pub max_tokens_cap: u64,
-    /// Deprecated and ignored: rtk-proxy's usage database, from before the gateway compressed
-    /// in-process. Still accepted so older config files load; startup warns about it.
-    pub rtk_proxy_db: Option<IgnoredAny>,
-    /// A CLI session unheard from (no model call, no heartbeat) for this long is closed as
-    /// abandoned. The CLI sends a heartbeat every 60 s, so keep this well above that.
-    pub session_idle_timeout_secs: u64,
-}
-
-impl Default for LlmConfig {
-    fn default() -> Self {
-        Self {
-            upstream: ANTHROPIC_UPSTREAM.to_owned(),
-            google_upstream: "https://generativelanguage.googleapis.com".to_owned(),
-            allowed_models: vec!["claude-*".to_owned(), "gemini-*".to_owned()],
-            max_tokens_cap: 64_000,
-            rtk_proxy_db: None,
-            session_idle_timeout_secs: 600,
         }
     }
 }
@@ -313,29 +280,10 @@ impl AgentConfig {
     }
 }
 
-/// Anthropic's API, the default `[llm] upstream`.
-pub const ANTHROPIC_UPSTREAM: &str = "https://api.anthropic.com";
-/// Where rtk-proxy used to listen; an upstream still pointing here reaches nothing now.
-const OLD_RTK_PROXY: &str = "127.0.0.1:8080";
-
 impl Config {
     /// Settings that load but no longer do what they used to, as messages to log at startup.
     pub fn warnings(&self) -> Vec<String> {
         let mut out = self.storage.warnings();
-        if self.llm.rtk_proxy_db.is_some() {
-            out.push(
-                "[llm] rtk_proxy_db is ignored: the gateway compresses tool output itself \
-                 (see [compression]); remove it"
-                    .to_owned(),
-            );
-        }
-        if self.llm.upstream.contains(OLD_RTK_PROXY) {
-            out.push(format!(
-                "[llm] upstream {} looks like the old rtk-proxy address; rtk-proxy is no longer \
-                 used, so point it at {ANTHROPIC_UPSTREAM}",
-                self.llm.upstream
-            ));
-        }
         if self.auth.db.is_some() {
             out.push(
                 "[auth] db is ignored: accounts no longer use SQLite, they live under \
@@ -375,7 +323,6 @@ mod tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/valerie.example.toml");
         let cfg = Config::load(Some(&path)).unwrap();
         assert_eq!(cfg.agent.model, "claude-opus-5-5");
-        assert_eq!(cfg.llm.upstream, ANTHROPIC_UPSTREAM);
         assert!(cfg.warnings().is_empty(), "{:?}", cfg.warnings());
         match cfg.storage.catalog {
             CatalogConfig::S3 { warehouse, s3, .. } => {
@@ -395,19 +342,21 @@ mod tests {
             "reachable from outside the container"
         );
         assert_eq!(cfg.dashboard_dir.as_deref(), Some(Path::new("/dashboard")));
-        assert_eq!(cfg.llm.upstream, ANTHROPIC_UPSTREAM);
         assert!(matches!(cfg.storage.catalog, CatalogConfig::S3 { .. }));
         assert!(cfg.compression.enabled);
         assert!(cfg.warnings().is_empty(), "{:?}", cfg.warnings());
     }
 
     #[test]
-    fn rtk_proxy_era_configs_still_load_with_warnings() {
-        let cfg: Config = toml::from_str(
-            "[llm]\nupstream = \"http://127.0.0.1:8080\"\nrtk_proxy_db = \"data/rtk-proxy/rtk-proxy.db\"\n",
+    fn llm_section_is_rejected() {
+        let err = toml::from_str::<Config>(
+            "[llm]\nupstream = \"https://api.anthropic.com\"\nallowed_models = [\"claude-*\"]\n",
         )
-        .unwrap();
-        assert_eq!(cfg.warnings().len(), 2, "{:?}", cfg.warnings());
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("unknown field `llm`"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

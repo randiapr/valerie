@@ -10,20 +10,25 @@
 //! - `POST /llm/sessions/{id}/google/v1beta/models/{model}:{method}`: Gemini
 //!   `generateContent`/`streamGenerateContent`; key in `x-goog-api-key`.
 
-use axum::Json;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
 use futures::StreamExt;
 use jiff::Timestamp;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use valerie_compression::Dialect;
 use valerie_core::Vendor;
-use valerie_types::{LlmStatus, RunId, Usage};
+use valerie_types::{
+    ApiKeyUpdate, LlmSettingsResponse, LlmStatus, Permission, RunId, UpdateLlmSettingsRequest,
+    Usage,
+};
 
-use super::auth::{AuthFailure, principal};
+use super::auth::{AuthFailure, principal, require_permission};
+use crate::auth::Principal;
+use crate::error::AppError;
 use crate::gateway::usage::{GeminiSseTap, SseUsageTap, UsageTap, from_json, gemini_from_json};
 use crate::state::AppState;
 use crate::storage::{RunStore, UsageRecord};
@@ -70,6 +75,64 @@ pub async fn status(State(state): State<AppState>) -> Json<LlmStatus> {
     Json(state.llm.status().await)
 }
 
+fn key_action_label(action: &ApiKeyUpdate) -> &'static str {
+    match action {
+        ApiKeyUpdate::Keep => "keep",
+        ApiKeyUpdate::Set { .. } => "set",
+        ApiKeyUpdate::Clear => "clear",
+    }
+}
+
+/// `GET /api/llm/settings`: inspect model gateway providers, key sources/states, and policy
+/// (admin only; never returns raw API keys).
+pub async fn get_settings(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Principal>,
+) -> Result<Json<LlmSettingsResponse>, AppError> {
+    require_permission(&caller, Permission::LlmManage)?;
+    Ok(Json(state.llm.get_settings().await?))
+}
+
+/// `PUT /api/llm/settings`: update upstreams, policy, and write-only encrypted provider keys
+/// (admin only; hot-reloads immediately into `Gateway`).
+pub async fn update_settings(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Principal>,
+    Json(req): Json<UpdateLlmSettingsRequest>,
+) -> Result<Json<LlmSettingsResponse>, AppError> {
+    require_permission(&caller, Permission::LlmManage)?;
+    let actor = caller.actor();
+    let updated = state.llm.update_settings(&req, actor.clone()).await?;
+    tracing::info!(
+        actor = actor.as_deref().unwrap_or("admin"),
+        anthropic_upstream = %updated.anthropic.upstream,
+        google_upstream = %updated.google.upstream,
+        anthropic_key = key_action_label(&req.anthropic_api_key),
+        google_key = key_action_label(&req.google_api_key),
+        max_tokens_cap = updated.max_tokens_cap,
+        session_idle_timeout_secs = updated.session_idle_timeout_secs,
+        "updated LLM provider settings"
+    );
+    Ok(Json(updated))
+}
+
+/// `POST /api/llm/settings/reencrypt`: re-encrypt stored provider API keys under the current
+/// primary `VALERIE_LLM_MASTER_KEY` (zero-downtime key rotation, admin only).
+pub async fn reencrypt_settings(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Principal>,
+) -> Result<Json<LlmSettingsResponse>, AppError> {
+    require_permission(&caller, Permission::LlmManage)?;
+    let actor = caller.actor();
+    let updated = state.llm.reencrypt_settings(actor.clone()).await?;
+    tracing::info!(
+        actor = actor.as_deref().unwrap_or("admin"),
+        primary_key_id = updated.primary_key_id.as_deref().unwrap_or("none"),
+        "re-encrypted stored LLM provider API keys"
+    );
+    Ok(Json(updated))
+}
+
 pub async fn messages(
     State(state): State<AppState>,
     Path(id): Path<RunId>,
@@ -114,7 +177,7 @@ pub async fn messages(
         return anthropic_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "api_error",
-            "the backend has no provider key (ANTHROPIC_API_KEY)",
+            "the backend has no Anthropic API key (configure it in the dashboard LLM Provider menu or set ANTHROPIC_API_KEY)",
         );
     }
     let Ok(request) = serde_json::from_slice::<Value>(&body) else {
@@ -154,7 +217,7 @@ pub async fn messages(
     let upstream = match gw.forward(&headers, body).await {
         Ok(r) => r,
         Err(e) => {
-            tracing::error!(%id, error = %e, upstream = gw.upstream(), "gateway upstream failed");
+            tracing::error!(%id, error = %e, upstream = %gw.upstream(), "gateway upstream failed");
             return anthropic_error(
                 StatusCode::BAD_GATEWAY,
                 "api_error",
@@ -218,7 +281,7 @@ pub async fn google(
     if !gw.serves(Vendor::Google) {
         return google_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            "the backend has no key for Gemini models (GEMINI_API_KEY)",
+            "the backend has no Google Gemini API key (configure it in the dashboard LLM Provider menu or set GEMINI_API_KEY)",
         );
     }
     let Ok(request) = serde_json::from_slice::<Value>(&body) else {
@@ -243,7 +306,7 @@ pub async fn google(
     let upstream = match gw.forward_google(&call, streamed, body).await {
         Ok(r) => r,
         Err(e) => {
-            tracing::error!(%id, error = %e, upstream = gw.google_upstream(), "gateway upstream failed");
+            tracing::error!(%id, error = %e, upstream = %gw.google_upstream(), "gateway upstream failed");
             return google_error(
                 StatusCode::BAD_GATEWAY,
                 "the backend could not reach its model upstream",

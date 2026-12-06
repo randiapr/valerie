@@ -9,15 +9,20 @@
 //! output in it ([`valerie_compression`]), swaps in the server's key, forwards the call, streams
 //! the reply back unchanged, and records the call's usage and savings.
 //!
-//! - `anthropic` (`claude-*`): `ANTHROPIC_API_KEY`; the call goes to `[llm] upstream`.
-//! - `google` (`gemini-*`): `GEMINI_API_KEY`; the call goes to `[llm] google_upstream`.
+//! Runtime configuration (upstreams, allowed models, token cap, idle timeout, and optional
+//! AES-256-GCM encrypted provider API keys) is managed from the dashboard **LLM Provider** admin
+//! menu and persisted at `<warehouse>/settings/llm.json` ([`settings::LlmSettingsStore`]). When no
+//! stored key is active for a provider, the gateway falls back to `ANTHROPIC_API_KEY` /
+//! `GEMINI_API_KEY`.
 //!
+//! - `settings` persists and encrypts provider config + keys on S3/RustFS (or in memory)
 //! - `usage` reads token counts out of the reply
 
+pub mod settings;
 pub mod usage;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
@@ -27,19 +32,110 @@ use serde_json::Value;
 use valerie_compression::engine::tokens::estimate_bytes;
 use valerie_compression::{Compressor, Dialect};
 use valerie_core::Vendor;
-use valerie_types::{LlmStatus, RtkSavings, RunId, RunSource, RunStatus};
+use valerie_types::{
+    LlmKeySource, LlmProviderSettings, LlmSettingsResponse, LlmStatus, LlmStoredKeyState,
+    RtkSavings, RunId, RunSource, RunStatus, UpdateLlmSettingsRequest,
+};
 
-use crate::config::LlmConfig;
+pub use settings::{
+    ANTHROPIC_UPSTREAM, GOOGLE_UPSTREAM, LlmConfig, LlmSettingsError, LlmSettingsStore,
+    LoadedLlmSettings, LoadedStoredKey, MasterKey, MasterKeyRing, ReencryptReport, ResetKeysReport,
+};
+
 use crate::runner::RunManager;
 use crate::storage::{RtkSavingsRecord, RunRecord, RunStore, StoreError};
 
 const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
 
+struct GatewayRuntime {
+    cfg: LlmConfig,
+    stored_anthropic: LoadedStoredKey,
+    stored_google: LoadedStoredKey,
+    env_anthropic_key: Option<String>,
+    env_google_key: Option<String>,
+    updated_at: Option<Timestamp>,
+    updated_by: Option<String>,
+}
+
+impl GatewayRuntime {
+    fn active_anthropic_key(&self) -> Option<&str> {
+        self.stored_anthropic
+            .plaintext
+            .as_deref()
+            .or(self.env_anthropic_key.as_deref())
+    }
+
+    fn active_google_key(&self) -> Option<&str> {
+        self.stored_google
+            .plaintext
+            .as_deref()
+            .or(self.env_google_key.as_deref())
+    }
+
+    fn anthropic_key_source(&self) -> LlmKeySource {
+        if self.stored_anthropic.plaintext.is_some() {
+            LlmKeySource::Stored
+        } else if self.env_anthropic_key.is_some() {
+            LlmKeySource::Env
+        } else {
+            LlmKeySource::None
+        }
+    }
+
+    fn google_key_source(&self) -> LlmKeySource {
+        if self.stored_google.plaintext.is_some() {
+            LlmKeySource::Stored
+        } else if self.env_google_key.is_some() {
+            LlmKeySource::Env
+        } else {
+            LlmKeySource::None
+        }
+    }
+
+    fn apply_loaded(&mut self, loaded: LoadedLlmSettings) {
+        self.cfg = loaded.cfg;
+        self.stored_anthropic = loaded.anthropic_key;
+        self.stored_google = loaded.google_key;
+        self.updated_at = loaded.updated_at;
+        self.updated_by = loaded.updated_by;
+    }
+
+    fn to_response(&self, store: &LlmSettingsStore) -> LlmSettingsResponse {
+        let ring = store.key_ring();
+        LlmSettingsResponse {
+            anthropic: LlmProviderSettings {
+                upstream: self.cfg.upstream.clone(),
+                key_source: self.anthropic_key_source(),
+                stored_key_state: self.stored_anthropic.state,
+                stored_key_hint: self.stored_anthropic.hint.clone(),
+                stored_key_id: self.stored_anthropic.key_id.clone(),
+                env_key_configured: self.env_anthropic_key.is_some(),
+            },
+            google: LlmProviderSettings {
+                upstream: self.cfg.google_upstream.clone(),
+                key_source: self.google_key_source(),
+                stored_key_state: self.stored_google.state,
+                stored_key_hint: self.stored_google.hint.clone(),
+                stored_key_id: self.stored_google.key_id.clone(),
+                env_key_configured: self.env_google_key.is_some(),
+            },
+            allowed_models: self.cfg.allowed_models.clone(),
+            max_tokens_cap: self.cfg.max_tokens_cap,
+            session_idle_timeout_secs: self.cfg.session_idle_timeout_secs,
+            encryption_configured: ring.has_primary(),
+            rotation_key_configured: ring.has_previous(),
+            primary_key_id: ring.primary_kid(),
+            persistent: store.is_persistent(),
+            updated_at: self.updated_at,
+            updated_by: self.updated_by.clone(),
+        }
+    }
+}
+
 pub struct Gateway {
     http: reqwest::Client,
-    cfg: LlmConfig,
-    key: Option<String>,
-    google_key: Option<String>,
+    runtime: RwLock<GatewayRuntime>,
+    settings_store: LlmSettingsStore,
     /// Open CLI sessions, by run id.
     sessions: Mutex<HashMap<RunId, Open>>,
     /// Where open sessions are served live (events, SSE). Without it sessions still work,
@@ -58,7 +154,8 @@ struct Open {
 }
 
 impl Gateway {
-    /// `key` is the provider key (`ANTHROPIC_API_KEY`); without one, model calls get 503.
+    /// `key` is the Anthropic env fallback (`ANTHROPIC_API_KEY`); without any active key, calls
+    /// get 503.
     pub fn new(cfg: LlmConfig, key: Option<String>) -> Self {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
@@ -66,13 +163,26 @@ impl Gateway {
             .expect("reqwest client builds");
         Self {
             http,
-            cfg,
-            key: key.filter(|k| !k.is_empty()),
-            google_key: None,
+            runtime: RwLock::new(GatewayRuntime {
+                cfg,
+                stored_anthropic: LoadedStoredKey::default(),
+                stored_google: LoadedStoredKey::default(),
+                env_anthropic_key: key.filter(|k| !k.is_empty()),
+                env_google_key: None,
+                updated_at: None,
+                updated_by: None,
+            }),
+            settings_store: LlmSettingsStore::memory(MasterKeyRing::empty()),
             sessions: Mutex::new(HashMap::new()),
             live: None,
             compressor: Arc::new(Compressor::disabled()),
         }
+    }
+
+    /// Attaches a persistent (or encrypted) [`LlmSettingsStore`] for `<warehouse>/settings/llm.json`.
+    pub fn with_settings_store(mut self, store: LlmSettingsStore) -> Self {
+        self.settings_store = store;
+        self
     }
 
     /// Compresses tool output in every call with `compressor`.
@@ -85,18 +195,10 @@ impl Gateway {
         &self.compressor
     }
 
-    /// The key for `gemini-*` models (`GEMINI_API_KEY`); without one they get 503.
-    pub fn with_google_key(mut self, key: Option<String>) -> Self {
-        self.google_key = key.filter(|k| !k.is_empty());
+    /// The env fallback key for `gemini-*` models (`GEMINI_API_KEY`); without one they get 503.
+    pub fn with_google_key(self, key: Option<String>) -> Self {
+        self.runtime_write().env_google_key = key.filter(|k| !k.is_empty());
         self
-    }
-
-    /// Whether the backend has a key for `vendor`.
-    pub fn serves(&self, vendor: Vendor) -> bool {
-        match vendor {
-            Vendor::Anthropic => self.key.is_some(),
-            Vendor::Google => self.google_key.is_some(),
-        }
     }
 
     /// Serves open sessions live through `runs`.
@@ -105,34 +207,101 @@ impl Gateway {
         self
     }
 
-    /// The backend has an Anthropic key.
-    pub fn configured(&self) -> bool {
-        self.key.is_some()
+    fn runtime_read(&self) -> std::sync::RwLockReadGuard<'_, GatewayRuntime> {
+        self.runtime.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn upstream(&self) -> &str {
-        &self.cfg.upstream
+    fn runtime_write(&self) -> std::sync::RwLockWriteGuard<'_, GatewayRuntime> {
+        self.runtime.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Hydrates runtime settings from `<warehouse>/settings/llm.json` if present. Logs clear
+    /// warnings/errors for keys that need rotation or failed decryption without blocking startup.
+    pub async fn load_persisted(&self) -> Result<bool, LlmSettingsError> {
+        let Some(loaded) = self.settings_store.load().await? else {
+            return Ok(false);
+        };
+        log_stored_key_health("anthropic", &loaded.anthropic_key);
+        log_stored_key_health("google", &loaded.google_key);
+        self.runtime_write().apply_loaded(loaded);
+        Ok(true)
+    }
+
+    /// Returns the non-secret view of current LLM provider settings, refreshing from storage if
+    /// persisted so multi-replica reads stay current.
+    pub async fn get_settings(&self) -> Result<LlmSettingsResponse, LlmSettingsError> {
+        if let Some(loaded) = self.settings_store.load().await? {
+            self.runtime_write().apply_loaded(loaded);
+        }
+        Ok(self.runtime_read().to_response(&self.settings_store))
+    }
+
+    /// Validates, persists, and immediately hot-reloads LLM provider settings into this gateway.
+    pub async fn update_settings(
+        &self,
+        req: &UpdateLlmSettingsRequest,
+        updated_by: Option<String>,
+    ) -> Result<LlmSettingsResponse, LlmSettingsError> {
+        let loaded = self.settings_store.save(req, updated_by).await?;
+        let mut rt = self.runtime_write();
+        rt.apply_loaded(loaded);
+        Ok(rt.to_response(&self.settings_store))
+    }
+
+    /// Re-encrypts stored provider keys under the active primary master key and hot-reloads.
+    pub async fn reencrypt_settings(
+        &self,
+        updated_by: Option<String>,
+    ) -> Result<LlmSettingsResponse, LlmSettingsError> {
+        let report = self.settings_store.reencrypt(updated_by).await?;
+        let mut rt = self.runtime_write();
+        rt.apply_loaded(report.loaded);
+        Ok(rt.to_response(&self.settings_store))
+    }
+
+    /// Whether the backend has an active key for `vendor`.
+    pub fn serves(&self, vendor: Vendor) -> bool {
+        let rt = self.runtime_read();
+        match vendor {
+            Vendor::Anthropic => rt.active_anthropic_key().is_some(),
+            Vendor::Google => rt.active_google_key().is_some(),
+        }
+    }
+
+    /// The backend has an active Anthropic key.
+    pub fn configured(&self) -> bool {
+        self.runtime_read().active_anthropic_key().is_some()
+    }
+
+    pub fn upstream(&self) -> String {
+        self.runtime_read().cfg.upstream.clone()
+    }
+
+    pub fn google_upstream(&self) -> String {
+        self.runtime_read().cfg.google_upstream.clone()
     }
 
     pub fn max_tokens_cap(&self) -> u64 {
-        self.cfg.max_tokens_cap
+        self.runtime_read().cfg.max_tokens_cap
     }
 
     pub fn model_allowed(&self, model: &str) -> bool {
-        !model.is_empty()
-            && self
-                .cfg
-                .allowed_models
-                .iter()
-                .any(|p| match p.strip_suffix('*') {
-                    Some(prefix) => model.starts_with(prefix),
-                    None => model == p,
-                })
+        if model.is_empty() {
+            return false;
+        }
+        self.runtime_read()
+            .cfg
+            .allowed_models
+            .iter()
+            .any(|p| match p.strip_suffix('*') {
+                Some(prefix) => model.starts_with(prefix),
+                None => model == p,
+            })
     }
 
     /// How long an open session may go unheard before it is closed as abandoned.
     pub fn idle_timeout(&self) -> Duration {
-        Duration::from_secs(self.cfg.session_idle_timeout_secs.max(1))
+        Duration::from_secs(self.runtime_read().cfg.session_idle_timeout_secs.max(1))
     }
 
     fn sessions(&self) -> std::sync::MutexGuard<'_, HashMap<RunId, Open>> {
@@ -313,17 +482,20 @@ impl Gateway {
         headers: &HeaderMap,
         body: Bytes,
     ) -> Result<reqwest::Response, reqwest::Error> {
-        let key = self.key.as_deref().unwrap_or_default();
+        let (upstream, key) = {
+            let rt = self.runtime_read();
+            (
+                rt.cfg.upstream.clone(),
+                rt.active_anthropic_key().unwrap_or_default().to_owned(),
+            )
+        };
         let version = headers
             .get("anthropic-version")
             .and_then(|v| v.to_str().ok())
             .unwrap_or(DEFAULT_ANTHROPIC_VERSION);
         let mut req = self
             .http
-            .post(format!(
-                "{}/v1/messages",
-                self.cfg.upstream.trim_end_matches('/')
-            ))
+            .post(format!("{}/v1/messages", upstream.trim_end_matches('/')))
             .header("content-type", "application/json")
             .header("x-api-key", key)
             .header("anthropic-version", version);
@@ -343,9 +515,16 @@ impl Gateway {
         streamed: bool,
         body: Bytes,
     ) -> Result<reqwest::Response, reqwest::Error> {
+        let (google_upstream, key) = {
+            let rt = self.runtime_read();
+            (
+                rt.cfg.google_upstream.clone(),
+                rt.active_google_key().unwrap_or_default().to_owned(),
+            )
+        };
         let mut url = format!(
             "{}/v1beta/models/{call}",
-            self.cfg.google_upstream.trim_end_matches('/')
+            google_upstream.trim_end_matches('/')
         );
         if streamed {
             url.push_str("?alt=sse");
@@ -353,39 +532,86 @@ impl Gateway {
         self.http
             .post(url)
             .header("content-type", "application/json")
-            .header(
-                "x-goog-api-key",
-                self.google_key.as_deref().unwrap_or_default(),
-            )
+            .header("x-goog-api-key", key)
             .body(body)
             .send()
             .await
     }
 
-    pub fn google_upstream(&self) -> &str {
-        &self.cfg.google_upstream
-    }
-
     pub async fn status(&self) -> LlmStatus {
+        let (upstream, google_upstream, providers) = {
+            let rt = self.runtime_read();
+            let mut providers = Vec::new();
+            if rt.active_anthropic_key().is_some() {
+                providers.push(Vendor::Anthropic.name().to_owned());
+            }
+            if rt.active_google_key().is_some() {
+                providers.push(Vendor::Google.name().to_owned());
+            }
+            (
+                rt.cfg.upstream.clone(),
+                rt.cfg.google_upstream.clone(),
+                providers,
+            )
+        };
         // Any HTTP answer means the upstream is reachable (the API itself answers 404 here).
-        let upstream_ok = self
-            .http
-            .get(&self.cfg.upstream)
-            .timeout(Duration::from_secs(3))
-            .send()
-            .await
-            .is_ok();
-        let providers: Vec<String> = [Vendor::Anthropic, Vendor::Google]
-            .into_iter()
-            .filter(|v| self.serves(*v))
-            .map(|v| v.name().to_owned())
-            .collect();
+        let (upstream_ok, google_upstream_ok) = tokio::join!(
+            async {
+                self.http
+                    .get(&upstream)
+                    .timeout(Duration::from_secs(3))
+                    .send()
+                    .await
+                    .is_ok()
+            },
+            async {
+                self.http
+                    .get(&google_upstream)
+                    .timeout(Duration::from_secs(3))
+                    .send()
+                    .await
+                    .is_ok()
+            },
+        );
         LlmStatus {
             configured: !providers.is_empty(),
             providers,
-            upstream: self.cfg.upstream.clone(),
+            upstream,
             upstream_ok,
+            google_upstream,
+            google_upstream_ok,
             compressed: self.compressor.enabled(),
+        }
+    }
+}
+
+fn log_stored_key_health(provider: &str, key: &LoadedStoredKey) {
+    match key.state {
+        LlmStoredKeyState::None | LlmStoredKeyState::Active => {}
+        LlmStoredKeyState::NeedsRotation => {
+            tracing::warn!(
+                provider,
+                key_id = key.key_id.as_deref().unwrap_or("unknown"),
+                "stored LLM API key was decrypted with VALERIE_LLM_MASTER_KEY_PREVIOUS; \
+                 re-encrypt in the dashboard LLM Provider menu or run `valerie-backend llm rotate-key`"
+            );
+        }
+        LlmStoredKeyState::MasterKeyMissing => {
+            tracing::error!(
+                provider,
+                key_id = key.key_id.as_deref().unwrap_or("unknown"),
+                "stored encrypted LLM API key cannot be decrypted because VALERIE_LLM_MASTER_KEY \
+                 is not set; falling back to env var or unconfigured until restored or cleared"
+            );
+        }
+        LlmStoredKeyState::DecryptFailed => {
+            tracing::error!(
+                provider,
+                key_id = key.key_id.as_deref().unwrap_or("unknown"),
+                "stored encrypted LLM API key failed decryption (wrong or lost VALERIE_LLM_MASTER_KEY); \
+                 falling back to env var or unconfigured; overwrite or clear in the dashboard \
+                 LLM Provider menu or run `valerie-backend llm reset-keys`"
+            );
         }
     }
 }

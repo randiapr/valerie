@@ -10,6 +10,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and valerie adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (pre-1.0: MINOR bumps may include breaking changes).
 
+## [0.7.0] - 2026-12-06
+
+### Added
+
+- `valerie-types`:
+  - Admin-only `Permission::LlmManage` (`llm:manage`) capability granted exclusively to `Role::Admin`.
+  - Shared LLM provider settings DTOs (`LlmKeySource`, `LlmStoredKeyState`, `LlmProviderSettings`,
+    `LlmSettingsResponse`, `ApiKeyUpdate`, `UpdateLlmSettingsRequest`) and Google upstream status
+    fields on `LlmStatus`.
+- `valerie-backend`:
+  - Persistent model gateway settings store (`<warehouse>/settings/llm.json` on S3/RustFS, or in
+    memory with `catalog = "memory"`) with AES-256-GCM encryption (`VALERIE_LLM_MASTER_KEY`),
+    zeroized key material, non-secret `kid` fingerprints, zero-downtime key rotation
+    (`VALERIE_LLM_MASTER_KEY_PREVIOUS`), and safe degraded-mode boot when a master key is missing
+    or mismatched.
+  - Admin-only dashboard HTTP endpoints (`GET/PUT /api/llm/settings`, `POST /api/llm/settings/reencrypt`)
+    with immediate live hot-reload into `Gateway` and `ANTHROPIC_API_KEY`/`GEMINI_API_KEY` env fallbacks.
+  - Operator CLI commands `valerie-backend llm status|rotate-key|reset-keys` for auditing,
+    rotating, and break-glass recovery of encrypted provider API keys.
+- `valerie-dashboard`:
+  - New admin-only **LLM Provider** sidebar menu and `/llm-providers` screen to configure Anthropic
+    and Google Gemini upstreams, write-only encrypted API keys, allowed model patterns, max tokens
+    cap, session idle timeout, connectivity checks, key rotation, and missing/lost key recovery.
+
+### Removed
+
+- **Breaking**: Removed the static `[llm]` section from `valerie-backend`'s TOML `Config`
+  (`config/valerie.example.toml`, `deploy/valerie.docker.toml`); model gateway configuration is now
+  managed dynamically via the admin **LLM Provider** dashboard menu.
+
 ## [0.6.0] - 2026-12-03
 
 ### Added

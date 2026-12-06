@@ -10,3 +10,5 @@ CLAUDE.md
 .agents
 AGENTS.md
 skills
+config/context.toml
+config/valerie.toml

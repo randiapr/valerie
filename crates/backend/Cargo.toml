@@ -41,10 +41,13 @@ toml.workspace = true
 subtle = "2.6.1"
 # Built-in accounts: argon2id passwords, SHA-256 token hashes, PKCE, admin password prompt.
 argon2 = "0.6.0"
-sha2 = "0.11.2"
+sha2 = "0.11.3"
 base64 = "0.23.1"
 getrandom = "0.4.3"
 rpassword = "7.5.5"
+# At-rest encryption for admin-managed LLM provider API keys (`VALERIE_LLM_MASTER_KEY`).
+aes-gcm = "0.10.3"
+zeroize = { version = "1.9.2", features = ["derive"] }
 # Long-term project memory (`remote` HTTP client for `valerie-context`) and masking secrets.
 valerie-memory = { workspace = true, features = ["remote"] }
 regex = "1.13.2"

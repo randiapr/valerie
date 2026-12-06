@@ -58,7 +58,13 @@ pub fn project_for(dir: &Path) -> String {
     let root = git(dir, &["rev-parse", "--show-toplevel"])
         .and_then(|r| Path::new(&r).canonicalize().ok())
         .unwrap_or_else(|| dir.to_owned());
-    let digest = format!("{:x}", Sha256::digest(root.to_string_lossy().as_bytes()));
+    let digest = Sha256::digest(root.to_string_lossy().as_bytes())
+        .iter()
+        .fold(String::with_capacity(64), |mut hex, b| {
+            use std::fmt::Write;
+            let _ = write!(hex, "{b:02x}");
+            hex
+        });
     local_project(&digest).expect("a SHA-256 hex digest is a local project id")
 }
 

@@ -15,14 +15,14 @@ use valerie_backend::config::{
     ENV_API_TOKEN, ENV_ORG_NAME, ENV_ORG_SLUG, InitAdminEnv, InitOrgEnv, MemoryBackendKind,
     MemoryConfig,
 };
-use valerie_backend::gateway::Gateway;
+use valerie_backend::gateway::{Gateway, LlmConfig, LlmSettingsStore, MasterKeyRing};
 use valerie_backend::memory::MemoryService;
 use valerie_backend::runner::{Executor, RemoteExecutor, RigExecutor, RunManager, RunnerConfig};
 use valerie_backend::state::AppState;
 use valerie_backend::storage::{self, RunStore};
 use valerie_compression::Compressor;
-use valerie_core::Rtk;
-use valerie_types::Role;
+use valerie_core::{Rtk, Vendor};
+use valerie_types::{LlmStoredKeyState, Role};
 
 #[derive(Debug, Parser)]
 #[command(name = "valerie-backend", version, about = "valerie backend server")]
@@ -46,6 +46,11 @@ enum Command {
     Tokens {
         #[command(subcommand)]
         command: TokensCommand,
+    },
+    /// Inspect, rotate, or reset encrypted LLM provider settings in `<warehouse>/settings/llm.json`.
+    Llm {
+        #[command(subcommand)]
+        command: LlmCommand,
     },
 }
 
@@ -107,6 +112,18 @@ enum TokensCommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum LlmCommand {
+    /// Inspect persisted LLM provider settings, master key fingerprint, and stored key health.
+    Status,
+    /// Re-encrypt stored provider API keys under the current `VALERIE_LLM_MASTER_KEY`
+    /// (reading old keys via `VALERIE_LLM_MASTER_KEY_PREVIOUS` during key rotation).
+    RotateKey,
+    /// Clear stored encrypted provider API keys from `<warehouse>/settings/llm.json` while
+    /// preserving upstreams and gateway policy (break-glass recovery for lost/compromised keys).
+    ResetKeys,
+}
+
 fn read_password(from_stdin: bool) -> anyhow::Result<String> {
     if from_stdin {
         let mut line = String::new();
@@ -124,17 +141,97 @@ fn read_password(from_stdin: bool) -> anyhow::Result<String> {
 async fn admin(cfg: &Config, command: Command) -> anyhow::Result<()> {
     if matches!(cfg.storage.catalog, storage::CatalogConfig::Memory) {
         bail!(
-            "storage.catalog = memory has no persistent account store; \
+            "storage.catalog = memory has no persistent store; \
              pass --config with `[storage] catalog = \"s3\"` (RustFS)"
         );
     }
     for warning in cfg.warnings() {
         tracing::warn!("{warning}");
     }
+    if let Command::Llm { command } = command {
+        let key_ring = MasterKeyRing::from_env().context("reading LLM master key env vars")?;
+        let settings = LlmSettingsStore::open(&cfg.storage.catalog, key_ring)
+            .context("opening the LLM settings store")?;
+        match command {
+            LlmCommand::Status => {
+                let ring = settings.key_ring();
+                println!(
+                    "master key: {}",
+                    ring.primary_kid().map_or_else(
+                        || "not set".to_owned(),
+                        |kid| format!("configured (kid={kid})")
+                    )
+                );
+                println!(
+                    "previous key: {}",
+                    if ring.has_previous() {
+                        "configured"
+                    } else {
+                        "not set"
+                    }
+                );
+                match settings.load().await? {
+                    None => println!("stored settings: none (defaults in effect)"),
+                    Some(loaded) => {
+                        println!(
+                            "anthropic: {}  stored_key={:?}  hint={}  kid={}",
+                            loaded.cfg.upstream,
+                            loaded.anthropic_key.state,
+                            loaded.anthropic_key.hint.as_deref().unwrap_or("-"),
+                            loaded.anthropic_key.key_id.as_deref().unwrap_or("-")
+                        );
+                        println!(
+                            "google:    {}  stored_key={:?}  hint={}  kid={}",
+                            loaded.cfg.google_upstream,
+                            loaded.google_key.state,
+                            loaded.google_key.hint.as_deref().unwrap_or("-"),
+                            loaded.google_key.key_id.as_deref().unwrap_or("-")
+                        );
+                        println!("allowed_models: {}", loaded.cfg.allowed_models.join(", "));
+                        println!("max_tokens_cap: {}", loaded.cfg.max_tokens_cap);
+                        println!(
+                            "session_idle_timeout_secs: {}",
+                            loaded.cfg.session_idle_timeout_secs
+                        );
+                        if loaded.anthropic_key.state == LlmStoredKeyState::NeedsRotation
+                            || loaded.google_key.state == LlmStoredKeyState::NeedsRotation
+                        {
+                            println!(
+                                "action required: run `valerie-backend llm rotate-key` to re-encrypt \
+                                 stored keys under the primary master key"
+                            );
+                        }
+                    }
+                }
+            }
+            LlmCommand::RotateKey => {
+                let report = settings.reencrypt(Some("cli".into())).await?;
+                println!(
+                    "re-encrypted {} stored API key(s) with kid={}",
+                    report.reencrypted_count,
+                    settings.key_ring().primary_kid().as_deref().unwrap_or("-")
+                );
+            }
+            LlmCommand::ResetKeys => {
+                let report = settings.reset_keys(Some("cli".into())).await?;
+                if report.existed {
+                    println!(
+                        "cleared {} stored API key(s) from <warehouse>/settings/llm.json \
+                         (upstreams and gateway policy preserved)",
+                        report.cleared_count
+                    );
+                } else {
+                    println!("no persisted LLM settings found (nothing to clear)");
+                }
+            }
+        }
+        return Ok(());
+    }
     let auth = AuthStore::open(&cfg.storage.catalog)
         .await
         .context("opening the account store")?;
     match command {
+        Command::Llm { .. } => unreachable!(),
         Command::Users { command } => match command {
             UsersCommand::Add {
                 email,
@@ -356,24 +453,50 @@ async fn main() -> anyhow::Result<()> {
             max_concurrent_runs: cfg.agent.max_concurrent_runs,
         },
     ));
+    let llm_key_ring = MasterKeyRing::from_env().context("reading LLM master key env vars")?;
+    let llm_settings = LlmSettingsStore::open(&cfg.storage.catalog, llm_key_ring)
+        .context("opening the LLM settings store")?;
     let llm = Arc::new(
-        Gateway::new(cfg.llm.clone(), std::env::var("ANTHROPIC_API_KEY").ok())
-            .with_google_key(std::env::var("GEMINI_API_KEY").ok())
-            .with_live(runs.clone())
-            .with_compressor(compressor.clone()),
+        Gateway::new(
+            LlmConfig::default(),
+            std::env::var("ANTHROPIC_API_KEY").ok(),
+        )
+        .with_google_key(std::env::var("GEMINI_API_KEY").ok())
+        .with_settings_store(llm_settings)
+        .with_live(runs.clone())
+        .with_compressor(compressor.clone()),
     );
-    if !llm.configured() {
-        tracing::warn!("ANTHROPIC_API_KEY is not set: the model gateway answers 503");
+    match llm
+        .load_persisted()
+        .await
+        .context("loading LLM provider settings")?
+    {
+        true => tracing::info!(
+            anthropic_upstream = %llm.upstream(),
+            google_upstream = %llm.google_upstream(),
+            "loaded persisted LLM provider settings"
+        ),
+        false => tracing::info!(
+            anthropic_upstream = %llm.upstream(),
+            google_upstream = %llm.google_upstream(),
+            "no persisted LLM provider settings yet; using defaults"
+        ),
+    }
+    if !llm.serves(Vendor::Anthropic) && !llm.serves(Vendor::Google) {
+        tracing::warn!(
+            "no LLM provider API key configured (configure in the dashboard LLM Provider menu \
+             or set ANTHROPIC_API_KEY / GEMINI_API_KEY): the model gateway answers 503"
+        );
     }
     if compressor.enabled() {
         tracing::info!(
-            upstream = llm.upstream(),
+            upstream = %llm.upstream(),
             min_tokens = cfg.compression.floor(),
             "model gateway compresses tool output"
         );
     } else {
         tracing::warn!(
-            upstream = llm.upstream(),
+            upstream = %llm.upstream(),
             "compression is off: tool output goes upstream unchanged"
         );
     }
@@ -386,14 +509,14 @@ async fn main() -> anyhow::Result<()> {
     {
         let (llm, store) = (llm.clone(), store.clone());
         tokio::spawn(async move {
-            // A quarter of the timeout, so a session is closed at most ~25% late.
-            let every = (llm.idle_timeout() / 4).clamp(
-                std::time::Duration::from_secs(1),
-                std::time::Duration::from_secs(60),
-            );
-            let mut tick = tokio::time::interval(every);
             loop {
-                tick.tick().await;
+                // Re-read dynamically so admin changes to `session_idle_timeout_secs` apply live.
+                let timeout = llm.idle_timeout();
+                let every = (timeout / 4).clamp(
+                    std::time::Duration::from_secs(1),
+                    std::time::Duration::from_secs(60),
+                );
+                tokio::time::sleep(every).await;
                 llm.reap_idle(llm.idle_timeout(), store.as_ref()).await;
             }
         });

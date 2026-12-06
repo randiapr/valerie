@@ -26,7 +26,7 @@ incremental_limit_gib := "15"
 incremental-guard:
     #!/usr/bin/env bash
     set -euo pipefail
-    dir="${CARGO_TARGET_DIR:-target}/debug/incremental"
+    dir="/Users/randiapriansyah/.cargo-target/debug/incremental"
     [[ -d "$dir" ]] || exit 0
     size_kib=$(du -sk "$dir" | cut -f1)
     if (( size_kib > {{incremental_limit_gib}} * 1024 * 1024 )); then
@@ -114,6 +114,18 @@ audit *args:
 [group('check')]
 deny:
     cargo deny check licenses bans sources
+
+# Check upgradable direct Cargo dependencies across the workspace without editing manifests (requires cargo-edit: cargo install cargo-edit --locked)
+[group('check')]
+[positional-arguments]
+outdated *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if ! command -v cargo-upgrade >/dev/null 2>&1; then
+        echo "cargo-upgrade is not installed (install with \`cargo install cargo-edit --locked\`)" >&2
+        exit 1
+    fi
+    exec cargo upgrade --dry-run --incompatible --recursive=false "$@"
 
 # Every Rust source file has the license header from .licenserc.yaml (installs license-eye with `go install` if missing, needs Go)
 [group('check')]
@@ -215,7 +227,7 @@ _license-eye *args:
 
 # Backend with in-memory storage (lost on restart) on :8787
 [group('run')]
-backend:
+backend: _ensure-dashboard
     cargo run -p valerie-backend
 
 # Accounts for `valerie login` (stored on RustFS via config/valerie.toml): `just users add you@example.com --name You`
@@ -262,7 +274,40 @@ install-rtk:
 [group('dashboard')]
 [working-directory('crates/dashboard')]
 dashboard-build:
+    rm -rf dist/.stage
     trunk build --release
+
+# Rebuild crates/dashboard/dist automatically when missing or older than dashboard/types sources
+[private]
+_ensure-dashboard:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    [[ "${VALERIE_SKIP_DASHBOARD_BUILD:-0}" != "1" ]] || exit 0
+    stamp="crates/dashboard/dist/index.html"
+    stale=0
+    if [[ ! -f "$stamp" || -d crates/dashboard/dist/.stage ]]; then
+        stale=1
+    elif [[ -n "$(find \
+        crates/dashboard/src \
+        crates/dashboard/assets \
+        crates/dashboard/index.html \
+        crates/dashboard/Trunk.toml \
+        crates/dashboard/Cargo.toml \
+        crates/types/src \
+        crates/types/Cargo.toml \
+        Cargo.toml \
+        Cargo.lock \
+        -type f -newer "$stamp" 2>/dev/null)" ]]; then
+        stale=1
+    fi
+    if (( stale )); then
+        if ! command -v trunk >/dev/null 2>&1; then
+            echo "warning: crates/dashboard/dist is missing or stale and \`trunk\` is not installed (run \`cargo install trunk --locked\`)" >&2
+            exit 0
+        fi
+        echo "dashboard bundle is missing or stale; running \`just dashboard-build\`..." >&2
+        just dashboard-build
+    fi
 
 # Dashboard dev server on :8788, proxying /api to the backend on :8787
 [group('dashboard')]
@@ -300,6 +345,15 @@ native-runner *args: incremental-guard
 native-backend *args: incremental-guard
     #!/usr/bin/env bash
     set -euo pipefail
+    is_cli_subcommand=0
+    for arg in "$@"; do
+        case "$arg" in
+            users|tokens|llm|help|-h|--help|-V|--version) is_cli_subcommand=1; break ;;
+        esac
+    done
+    if (( ! is_cli_subcommand )); then
+        just _ensure-dashboard
+    fi
     [[ -n "${VALERIE_S3_ACCESS_KEY_ID:-}" || -z "${RUSTFS_ACCESS_KEY:-}" ]] || export VALERIE_S3_ACCESS_KEY_ID="$RUSTFS_ACCESS_KEY"
     [[ -n "${VALERIE_S3_SECRET_ACCESS_KEY:-}" || -z "${RUSTFS_SECRET_KEY:-}" ]] || export VALERIE_S3_SECRET_ACCESS_KEY="$RUSTFS_SECRET_KEY"
     exec cargo run -p valerie-backend -- "$@"
@@ -413,7 +467,7 @@ docker-rustfs-up: _require-env
 
 # Backend on the host with everything on RustFS (catalog, tables, objects); starts Docker RustFS first
 [group('docker')]
-docker-backend-persist: docker-rustfs-up
+docker-backend-persist: docker-rustfs-up _ensure-dashboard
     #!/usr/bin/env bash
     set -euo pipefail
     test -f {{ backend_config }} || { echo '{{ backend_config }} missing: run `just setup`' >&2; exit 1; }

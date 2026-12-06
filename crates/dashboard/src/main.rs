@@ -15,6 +15,7 @@ use valerie_types::Permission;
 
 use crate::features::auth::view::{LoginPage, RequirePermission};
 use crate::features::auth::viewmodel::AuthSession;
+use crate::features::llm_provider::view::LlmProviderPage;
 use crate::features::run::view::RunPage;
 use crate::features::runs::view::RunsPage;
 use crate::features::setup::view::SetupPage;
@@ -70,6 +71,14 @@ fn App() -> impl IntoView {
                     view=|| view! {
                         <RequirePermission permission=Permission::UsersManage>
                             <UsersPage />
+                        </RequirePermission>
+                    }
+                />
+                <Route
+                    path=path!("/llm-providers")
+                    view=|| view! {
+                        <RequirePermission permission=Permission::LlmManage>
+                            <LlmProviderPage />
                         </RequirePermission>
                     }
                 />
