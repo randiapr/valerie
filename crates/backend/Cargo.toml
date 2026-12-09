@@ -8,54 +8,52 @@ license.workspace = true
 publish = false
 
 [dependencies]
-valerie-types = { workspace = true, features = ["gen"] }
-valerie-core.workspace = true
-
-# Storage: the shared Iceberg + RustFS layer. The backend's own tables and queries use iceberg and
-# datafusion directly (versions pinned together in the workspace).
-valerie-storage.workspace = true
 # In-process compression of tool output in gateway calls.
 valerie-compression.workspace = true
-iceberg.workspace = true
-datafusion.workspace = true
-
-anyhow.workspace = true
-thiserror.workspace = true
-async-trait.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-uuid.workspace = true
-jiff.workspace = true
-tokio.workspace = true
-futures.workspace = true
-tracing.workspace = true
-tracing-subscriber.workspace = true
-tokio-util.workspace = true
-tokio-stream.workspace = true
-async-stream = "0.3.6"
-axum = "0.8.9"
-tower-http = { version = "0.7.1", features = ["fs", "trace", "cors"] }
-tower-sessions = { version = "0.15", features = ["memory-store"] }
-clap.workspace = true
-toml.workspace = true
-subtle = "2.6.1"
-# Built-in accounts: argon2id passwords, SHA-256 token hashes, PKCE, admin password prompt.
-argon2 = "0.6.0"
-sha2 = "0.11.3"
-base64 = "0.23.1"
-getrandom = "0.4.3"
-rpassword = "7.5.5"
-# At-rest encryption for admin-managed LLM provider API keys (`VALERIE_LLM_MASTER_KEY`).
-aes-gcm = "0.10.3"
-zeroize = { version = "1.9.2", features = ["derive"] }
+valerie-core.workspace = true
 # Long-term project memory (`remote` HTTP client for `valerie-context`) and masking secrets.
 valerie-memory = { workspace = true, features = ["remote"] }
-regex = "1.13.2"
+# Storage: the shared Iceberg + RustFS layer.
+valerie-storage.workspace = true
+valerie-types = { workspace = true, features = ["gen"] }
+
+# At-rest encryption for admin-managed LLM provider API keys (`VALERIE_LLM_MASTER_KEY`).
+aes-gcm = "0.10.3"
+anyhow.workspace = true
+# Built-in accounts: argon2id passwords, SHA-256 token hashes, PKCE, admin password prompt.
+argon2 = "0.6.0"
+async-stream = "0.3.6"
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+clap.workspace = true
+# The backend's own tables and queries use iceberg and datafusion directly (versions pinned in workspace).
+datafusion.workspace = true
+futures.workspace = true
+getrandom.workspace = true
+iceberg.workspace = true
+jiff.workspace = true
+regex.workspace = true
 # The model gateway forwards to Anthropic / Google.
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "stream"] }
+reqwest.workspace = true
+rpassword = "7.5.5"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+tower-http = { workspace = true, features = ["fs", "cors"] }
+tower-sessions = { version = "0.15", features = ["memory-store"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zeroize = { version = "1.9.2", features = ["derive"] }
 
 [dev-dependencies]
-tower = { version = "0.5.3", features = ["util"] }
 http-body-util = "0.1.5"
+tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
-tempfile = "3.27.0"
+tower = { version = "0.5.3", features = ["util"] }

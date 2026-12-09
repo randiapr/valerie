@@ -368,13 +368,31 @@ async fn ensure_model(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn hex_digest(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut hex, b| {
+            let _ = write!(hex, "{b:02x}");
+            hex
+        })
+}
+
 async fn sha256_file(path: &Path) -> Result<String> {
     let path = path.to_owned();
     tokio::task::spawn_blocking(move || -> Result<String> {
+        use std::io::Read;
         let mut f = std::fs::File::open(&path)?;
         let mut hasher = Sha256::new();
-        std::io::copy(&mut f, &mut hasher)?;
-        Ok(format!("{:x}", hasher.finalize()))
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        Ok(hex_digest(&hasher.finalize()))
     })
     .await
     .map_err(|e| MemoryError::Model(format!("hashing task failed: {e}")))?
@@ -411,7 +429,7 @@ async fn download(file: &ModelFile, dest: &Path) -> Result<()> {
     }
     out.flush().await?;
     drop(out);
-    let got = format!("{:x}", hasher.finalize());
+    let got = hex_digest(&hasher.finalize());
     if got != file.sha256 {
         remove_if_exists(&tmp).await?;
         return Err(MemoryError::Model(format!(

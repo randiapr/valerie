@@ -23,40 +23,52 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.7.0"
+version = "0.7.1"
 edition = "2024"
-rust-version = "1.97.0"
+rust-version = "1.100.1"
 license = "Apache-2.0"
 
 [workspace.dependencies]
-valerie-types = { path = "crates/types" }
+# Workspace crates
+valerie-compression = { path = "crates/compression" }
 valerie-core = { path = "crates/core" }
 valerie-memory = { path = "crates/memory" }
 valerie-storage = { path = "crates/storage" }
-valerie-compression = { path = "crates/compression" }
+valerie-types = { path = "crates/types" }
 
 # Storage: Apache Iceberg. iceberg-rust 0.11 pins arrow/parquet 58 and datafusion 54, so bump
 # these together, never one alone.
-iceberg = "0.11.0"
-iceberg-storage-opendal = { version = "0.11.0", features = ["opendal-s3"] }
-iceberg-datafusion = "0.11.0"
 datafusion = "54.2.0"
+iceberg = "0.11.0"
+iceberg-datafusion = "0.11.0"
+iceberg-storage-opendal = { version = "0.11.0", features = ["opendal-s3"] }
 
+# Shared libraries
 anyhow = "1.0.105"
-thiserror = "2.0.21"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-uuid = { version = "1.29.3", features = ["serde"] }
-jiff = { version = "1.1.0", default-features = false, features = ["serde", "std"] }
-tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync", "time", "process", "fs", "io-util", "signal"] }
-tokio-util = "0.7.20"
-tokio-stream = { version = "0.1.19", features = ["sync"] }
-futures = "0.3.34"
 async-trait = "0.1.92"
+axum = "0.8.9"
+base64 = "0.23.1"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+futures = "0.3.34"
+getrandom = "0.4.4"
+jiff = { version = "1.1.1", default-features = false, features = ["serde", "std"] }
+libc = "0.2.191"
+regex = "1.13.2"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "stream"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+subtle = "2.6.1"
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync", "time", "process", "fs", "io-util", "signal"] }
+tokio-stream = { version = "0.1.19", features = ["sync"] }
+tokio-util = "0.7.20"
+toml = "1.2.3"
+tower-http = { version = "0.7.1", features = ["trace"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
-toml = "1.2.3"
-clap = { version = "4.6.10", features = ["derive", "env"] }
+uuid = { version = "1.29.3", features = ["serde"] }
 
 # Replace HelixDB's `helix-metrics` with a local Apache-2.0 no-op stub.
 # TODO: Search for an Apache-2.0 metrics/observability alternative or restore upstream once
