@@ -13,16 +13,17 @@ path = "src/main.rs"
 
 [dependencies]
 valerie-core.workspace = true
-valerie-types.workspace = true
 valerie-memory = { workspace = true, features = ["remote"] }
+valerie-types.workspace = true
+
 anyhow.workspace = true
+clap.workspace = true
+futures.workspace = true
+jiff.workspace = true
+regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-jiff.workspace = true
+sha2.workspace = true
 tokio.workspace = true
-futures.workspace = true
-clap.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-regex = "1.13.2"
-sha2 = "0.10.9"

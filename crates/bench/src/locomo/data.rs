@@ -91,7 +91,7 @@ pub struct Qa {
 impl Dataset {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-        let sha256 = format!("{:x}", Sha256::digest(&bytes));
+        let sha256 = hex_digest(&Sha256::digest(&bytes));
         let raw: Vec<Value> = serde_json::from_slice(&bytes)
             .with_context(|| format!("parsing {}", path.display()))?;
         let samples = raw
@@ -100,6 +100,16 @@ impl Dataset {
             .collect::<anyhow::Result<Vec<_>>>()?;
         Ok(Self { samples, sha256 })
     }
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut hex, b| {
+            let _ = write!(hex, "{b:02x}");
+            hex
+        })
 }
 
 fn str_field<'a>(v: &'a Value, key: &str) -> anyhow::Result<&'a str> {

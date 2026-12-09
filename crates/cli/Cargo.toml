@@ -12,35 +12,36 @@ name = "valerie"
 path = "src/main.rs"
 
 [dependencies]
-valerie-types.workspace = true
 valerie-core.workspace = true
+valerie-types.workspace = true
+
 anyhow.workspace = true
-thiserror.workspace = true
+# Browser login: PKCE (RFC 7636) and random state.
+base64.workspace = true
+clap.workspace = true
+futures.workspace = true
+getrandom.workspace = true
+jiff.workspace = true
+reqwest = { workspace = true, features = ["json"] }
+# Line editing for the interactive session.
+rustyline = "19.0.0"
 serde.workspace = true
 serde_json.workspace = true
-jiff.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
-futures.workspace = true
-clap.workspace = true
 toml.workspace = true
 # Writes `/backend` and `/model` back to config.toml, keeping the user's comments.
 toml_edit = "0.25.21"
 tracing.workspace = true
 tracing-subscriber.workspace = true
-# Line editing for the interactive session.
-rustyline = "19.0.0"
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls", "http2"] }
-# Browser login: PKCE (RFC 7636) and random state.
-sha2 = "0.11.3"
-base64 = "0.23.1"
-getrandom = "0.4.3"
 
 [target.'cfg(unix)'.dependencies]
 # Restoring the terminal on SIGHUP/SIGTERM, and signal numbers.
-libc = "0.2.191"
+libc.workspace = true
 
 [dev-dependencies]
-tempfile = "3.27.0"
 # A fake token endpoint for the login test.
-axum = "0.8.9"
+axum.workspace = true
+tempfile.workspace = true

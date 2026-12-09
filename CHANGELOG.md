@@ -10,6 +10,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and valerie adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (pre-1.0: MINOR bumps may include breaking changes).
 
+## [0.7.1] - 2026-12-09
+
+### Changed
+
+- Refactored all workspace `Cargo.toml` manifests to move shared libraries (`axum`, `base64`,
+  `getrandom`, `libc`, `regex`, `reqwest`, `sha2`, `subtle`, `tempfile`, and `tower-http`) into
+  `[workspace.dependencies]`, sorted dependencies consistently, and removed unused direct
+  dependencies (`uuid` in `valerie-backend`, `thiserror` in `valerie-context`, `send_wrapper` in
+  `valerie-dashboard`, and `tempfile` in `valerie-memory`).
+- Unified `sha2` to `0.11.3` across the workspace (updating hex digest formatting and buffered file
+  hashing in `valerie-bench` and `valerie-memory`), bumped `rust-version` to `1.100.1`, and updated
+  `getrandom`, `jiff`, `serde`, and `serde_json`.
+
 ## [0.7.0] - 2026-12-06
 
 ### Added
