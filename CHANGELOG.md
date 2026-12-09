@@ -10,6 +10,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and valerie adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (pre-1.0: MINOR bumps may include breaking changes).
 
+## [0.7.2] - 2026-12-09
+
+### Changed
+
+- Removed 12 stale `memvid-core` advisory ignores from `.cargo/audit.toml`, retaining only
+  `RUSTSEC-2026-0194` and `RUSTSEC-2026-0195` with an updated rationale for `quick-xml 0.38.4`
+  (transitively pulled by `object_store 0.12.5` via HelixDB's `slatedb`).
+- Updated yanked `pin-project-lite` from `0.2.18` to `0.2.19` in `Cargo.lock`.
+
 ## [0.7.1] - 2026-12-09
 
 ### Changed
