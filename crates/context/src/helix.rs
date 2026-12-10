@@ -1,31 +1,38 @@
 // Copyright 2026 Randi Apriansyah
 // SPDX-License-Identifier: Apache-2.0
 
-//! Embedded HelixDB v3.9.0 [`MemoryBackend`] and [`MemoryStore`] implementation.
+//! Embedded HelixDB v3.10.0 [`MemoryBackend`] and [`MemoryStore`] implementation.
 //!
-//! - Uses `helix_db::Client::open_with_config` (writer) or `open_reader_with_config` (reader).
+//! - Holds [`Arc<HelixDB>`] directly via `HelixDB::open_with_config` (writer) or
+//!   `HelixDB::open_reader_with_config` (reader), with embedded telemetry explicitly disabled
+//!   (`QueryTelemetry::Disabled`).
 //! - On S3/RustFS (`StorageConfig::S3`), enables a bounded `CacheMode::Hybrid` local NVMe cache
 //!   so HNSW hops and SlateDB reads avoid S3 round-trips.
 //! - Uses tenant-partitioned (`namespace`) cosine vector and Tantivy BM25 text indexes with
 //!   strong search consistency (default in HelixDB), so every committed `put` is immediately
 //!   searchable with zero batch-rebuild delay.
-//! - Detects `writer_fenced_commit_outcome_unknown` and signals shutdown so a fenced writer never
-//!   keeps serving stale or conflicting operations.
+//! - Reads [`StorageState`] directly from SlateDB's status channel (zero I/O, updated even while
+//!   idle) for liveness/readiness probes and exposes [`HelixContextBackend::flush_writer_memtable`]
+//!   and [`HelixContextBackend::close`] for clean writer handoff and graceful shutdown.
+//! - Retries transient `index_backpressure` errors (guaranteed rejected without effect by HelixDB)
+//!   with bounded exponential backoff.
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use helix_db::dsl::prelude::*;
 use helix_db::{
-    CacheMode, Client, DbConfig, FtsHybridCacheConfig, FtsWarmConfig, HelixDbSource, HelixError,
-    ObjectStoreWarmLevel, SlateHybridCacheConfig, SlateObjectStoreCacheSettings, SlateWarmConfig,
-    VectorMemoryBudget, VectorMemorySettings, VectorPartWarm,
+    CacheMode, DbConfig, FtsHybridCacheConfig, FtsWarmConfig, HelixDB, HelixDbSource,
+    IndexDdlReceipt, IndexOperationStatus, ObjectStoreWarmLevel, QueryErrorCode,
+    SlateHybridCacheConfig, SlateObjectStoreCacheSettings, SlateWarmConfig, VectorMemoryBudget,
+    VectorMemorySettings, VectorPartWarm,
 };
-use helix_db_engine::ObjectStorageBucket;
+use helix_db_engine::config::QueryTelemetry;
+use helix_db_engine::error::HelixDbError;
+use helix_db_engine::{ObjectStorageBucket, StorageState};
 use serde_json::Value;
 use valerie_memory::embed::Embedder;
 use valerie_memory::{
@@ -41,25 +48,28 @@ const FORMAT: u32 = 1;
 const LABEL_META: &str = "NamespaceMeta";
 const LABEL_RECORD: &str = "MemoryRecord";
 /// Maximum records inserted in one transactional `write_batch`.
-const WRITE_BATCH_SIZE: usize = 64;
+///
+/// HelixDB v3.10.0 scales optimizer limits per batch root and leases 1M node/edge IDs at a time.
+const WRITE_BATCH_SIZE: usize = 128;
+/// Maximum retry attempts when HelixDB returns retryable `index_backpressure`.
+const BACKPRESSURE_MAX_ATTEMPTS: usize = 5;
+const BACKPRESSURE_INITIAL_BACKOFF_MS: u64 = 25;
 /// Standard Reciprocal Rank Fusion smoothing constant.
 pub(crate) const RRF_K: f32 = 60.0;
-const FENCED_ERROR_CODE: &str = "writer_fenced_commit_outcome_unknown";
 const MIB: usize = 1024 * 1024;
 const MIB_U64: u64 = 1024 * 1024;
 
 pub struct HelixContextBackend {
-    client: Client,
+    db: Arc<HelixDB>,
     embedder: Arc<dyn Embedder>,
     mode: ServiceMode,
-    fenced: Arc<AtomicBool>,
 }
 
 impl HelixContextBackend {
     /// Opens an embedded HelixDB instance against `storage` in `mode` (`Writer` or `Reader`).
     ///
-    /// In `Writer` mode, idempotently creates and waits for all required secondary, vector, and
-    /// BM25 text indexes before returning.
+    /// In `Writer` mode, idempotently creates and waits for all required secondary, unique edge,
+    /// vector, BM25 text, and substring indexes before returning.
     pub async fn open(
         storage: &StorageConfig,
         cache: &HybridCacheConfig,
@@ -71,17 +81,16 @@ impl HelixContextBackend {
         }
         let source = build_source(storage);
         let db_config = build_db_config(&source, storage, cache)?;
-        let client = match mode {
-            ServiceMode::Writer => Client::open_with_config(source, db_config).await,
-            ServiceMode::Reader => Client::open_reader_with_config(source, db_config).await,
+        let db = match mode {
+            ServiceMode::Writer => HelixDB::open_with_config(source, db_config).await,
+            ServiceMode::Reader => HelixDB::open_reader_with_config(source, db_config).await,
         }
         .map_err(|e| backend_err(format!("opening embedded helix-db: {e}")))?;
 
         let backend = Self {
-            client,
+            db: Arc::new(db),
             embedder,
             mode,
-            fenced: Arc::new(AtomicBool::new(false)),
         };
 
         if mode == ServiceMode::Writer {
@@ -103,12 +112,47 @@ impl HelixContextBackend {
         self.embedder.dimension()
     }
 
-    pub fn is_fenced(&self) -> bool {
-        self.fenced.load(Ordering::Acquire)
+    /// Current SlateDB storage state read without I/O.
+    pub fn storage_state(&self) -> StorageState {
+        self.db.storage_state()
     }
 
-    pub fn fenced_flag(&self) -> Arc<AtomicBool> {
-        self.fenced.clone()
+    /// True once SlateDB reports that a newer writer fenced this handle.
+    pub fn is_fenced(&self) -> bool {
+        self.db.storage_state() == StorageState::Fenced
+    }
+
+    /// True when storage is open and every index family has its runtime authority.
+    pub fn is_ready(&self) -> bool {
+        self.db.storage_state() == StorageState::Open
+            && self.db.index_runtime_readiness().is_ready()
+    }
+
+    /// Mirrors HelixDB's own server liveness contract: a fenced writer stays live (while
+    /// failing readiness) so process supervisors do not restart it into a fencing loop with the
+    /// newer writer; `Failed` and `Closed` handles report unhealthy.
+    pub fn is_live(&self) -> bool {
+        matches!(
+            self.db.storage_state(),
+            StorageState::Open | StorageState::Fenced
+        )
+    }
+
+    /// Flushes the writer's memtable to an L0 SST so a successor writer opening the store does
+    /// not need to replay the entire WAL backlog (HelixDB v3.10.0 handoff flush).
+    pub async fn flush_writer_memtable(&self) -> Result<()> {
+        if self.mode == ServiceMode::Reader {
+            return Err(backend_err("cannot flush memtable on read-only replica"));
+        }
+        self.db
+            .flush_writer_memtable()
+            .await
+            .map_err(map_helix_error)
+    }
+
+    /// Flushes pending state, stops background index tasks, and closes SlateDB cleanly.
+    pub async fn close(&self) -> Result<()> {
+        self.db.close().await.map_err(map_helix_error)
     }
 
     pub(crate) fn embedder(&self) -> &Arc<dyn Embedder> {
@@ -116,17 +160,7 @@ impl HelixContextBackend {
     }
 
     pub(crate) async fn exec(&self, req: QueryRequest) -> Result<Value> {
-        let res: std::result::Result<Value, HelixError> = self.client.query(req).send().await;
-        match res {
-            Ok(val) => Ok(val),
-            Err(err) => {
-                if is_fenced_error(&err) {
-                    self.fenced.store(true, Ordering::Release);
-                    tracing::error!(error = %err, "embedded helix-db writer was fenced by another writer");
-                }
-                Err(backend_err(err))
-            }
-        }
+        exec_json(&self.db, &req).await
     }
 
     async fn ensure_indexes(&self) -> Result<()> {
@@ -219,6 +253,20 @@ impl HelixContextBackend {
                     "search_text",
                 )),
             )
+            .var_as(
+                "ctx_edge_sup",
+                g().create_index_if_not_exists(IndexSpec::edge_unique_equality(
+                    crate::sdlc::EDGE_SUPERSEDES,
+                    crate::sdlc::PROP_EDGE_KEY,
+                )),
+            )
+            .var_as(
+                "ctx_edge_res",
+                g().create_index_if_not_exists(IndexSpec::edge_unique_equality(
+                    crate::sdlc::EDGE_RESOLVED_BY,
+                    crate::sdlc::PROP_EDGE_KEY,
+                )),
+            )
             .returning([
                 "meta_ns",
                 "rec_key",
@@ -232,6 +280,8 @@ impl HelixContextBackend {
                 "ctx_vec",
                 "ctx_txt",
                 "ctx_sub",
+                "ctx_edge_sup",
+                "ctx_edge_res",
             ]);
 
         let resp = self.exec(QueryRequest::write(batch)).await?;
@@ -249,9 +299,17 @@ impl HelixContextBackend {
             "ctx_vec",
             "ctx_txt",
             "ctx_sub",
+            "ctx_edge_sup",
+            "ctx_edge_res",
         ] {
-            if let Some(op_id) = extract_operation_id(&resp[key]) {
-                op_ids.push(op_id);
+            let receipt: IndexDdlReceipt = serde_json::from_value(resp[key].clone())
+                .map_err(|e| backend_err(format!("decoding index DDL receipt `{key}`: {e}")))?;
+            match receipt {
+                IndexDdlReceipt::Accepted { operation_id, .. }
+                | IndexDdlReceipt::ExistingOperation { operation_id } => {
+                    op_ids.push(operation_id.to_string());
+                }
+                IndexDdlReceipt::AlreadyActive { .. } => {}
             }
         }
         for op_id in op_ids {
@@ -269,17 +327,28 @@ impl HelixContextBackend {
                     .returning(["status"]),
             );
             let resp = self.exec(req).await?;
-            match resp["status"]["status"].as_str() {
-                Some("succeeded") => return Ok(()),
-                Some("queued" | "running") => {}
-                Some(other) => {
+            let status: IndexOperationStatus = serde_json::from_value(resp["status"].clone())
+                .map_err(|e| {
+                    backend_err(format!(
+                        "decoding status for index operation {operation_id}: {e} ({resp})"
+                    ))
+                })?;
+            match status {
+                IndexOperationStatus::Succeeded { .. } => return Ok(()),
+                IndexOperationStatus::Queued { .. } | IndexOperationStatus::Running { .. } => {}
+                IndexOperationStatus::Blocked {
+                    blocker_code,
+                    message,
+                    ..
+                } => {
                     return Err(backend_err(format!(
-                        "index operation {operation_id} ended in status `{other}`: {resp}"
+                        "index operation {operation_id} blocked ({blocker_code:?}): {}",
+                        message.as_deref().unwrap_or("no diagnostic message")
                     )));
                 }
-                None => {
+                IndexOperationStatus::Aborted { .. } => {
                     return Err(backend_err(format!(
-                        "index operation {operation_id} returned malformed status: {resp}"
+                        "index operation {operation_id} was aborted"
                     )));
                 }
             }
@@ -323,11 +392,10 @@ impl HelixContextBackend {
 
     fn store_for(&self, namespace: &str) -> Arc<dyn MemoryStore> {
         Arc::new(HelixContextStore {
-            client: self.client.clone(),
+            db: self.db.clone(),
             embedder: self.embedder.clone(),
             namespace: namespace.to_owned(),
             mode: self.mode,
-            fenced: self.fenced.clone(),
         })
     }
 }
@@ -343,7 +411,7 @@ struct NamespaceMeta {
 impl MemoryBackend for HelixContextBackend {
     fn describe(&self) -> String {
         format!(
-            "helix-db v3.9.0 embedded ({}) + {}",
+            "helix-db v3.10.0 embedded ({}) + {}",
             self.mode.as_str(),
             self.embedder.describe()
         )
@@ -429,26 +497,15 @@ impl MemoryBackend for HelixContextBackend {
 }
 
 struct HelixContextStore {
-    client: Client,
+    db: Arc<HelixDB>,
     embedder: Arc<dyn Embedder>,
     namespace: String,
     mode: ServiceMode,
-    fenced: Arc<AtomicBool>,
 }
 
 impl HelixContextStore {
     async fn exec(&self, req: QueryRequest) -> Result<Value> {
-        let res: std::result::Result<Value, HelixError> = self.client.query(req).send().await;
-        match res {
-            Ok(val) => Ok(val),
-            Err(err) => {
-                if is_fenced_error(&err) {
-                    self.fenced.store(true, Ordering::Release);
-                    tracing::error!(error = %err, "embedded helix-db writer was fenced by another writer");
-                }
-                Err(backend_err(err))
-            }
-        }
+        exec_json(&self.db, &req).await
     }
 
     async fn check_existing_ids(&self, records: &[MemoryRecord]) -> Result<()> {
@@ -549,8 +606,7 @@ impl MemoryStore for HelixContextStore {
         let texts: Vec<&str> = records.iter().map(|r| r.text.as_str()).collect();
         let embeddings = self.embedder.embed_documents(&texts).await?;
 
-        for chunk in records.chunks(WRITE_BATCH_SIZE).enumerate() {
-            let (chunk_idx, rec_chunk) = chunk;
+        for (chunk_idx, rec_chunk) in records.chunks(WRITE_BATCH_SIZE).enumerate() {
             let offset = chunk_idx * WRITE_BATCH_SIZE;
             let mut batch = write_batch();
             let mut names = Vec::with_capacity(rec_chunk.len());
@@ -640,6 +696,45 @@ impl MemoryStore for HelixContextStore {
     }
 }
 
+async fn exec_json(db: &HelixDB, req: &QueryRequest) -> Result<Value> {
+    let encoded = serde_json::to_vec(req)
+        .map_err(|e| backend_err(format!("serializing helix query request: {e}")))?;
+
+    for attempt in 0..BACKPRESSURE_MAX_ATTEMPTS {
+        match db.query_json(&encoded).await {
+            Ok(mut bytes) => {
+                return simd_json::from_slice(&mut bytes)
+                    .map_err(|e| backend_err(format!("decoding helix query response: {e}")));
+            }
+            Err(err)
+                if err.error_code() == QueryErrorCode::IndexBackpressure
+                    && attempt + 1 < BACKPRESSURE_MAX_ATTEMPTS =>
+            {
+                let delay = Duration::from_millis(BACKPRESSURE_INITIAL_BACKOFF_MS << attempt);
+                tracing::warn!(
+                    attempt = attempt + 1,
+                    delay_ms = delay.as_millis() as u64,
+                    error = %err,
+                    "retrying helix query after transient index_backpressure"
+                );
+                tokio::time::sleep(delay).await;
+            }
+            Err(err) => return Err(map_helix_error(err)),
+        }
+    }
+    unreachable!("backpressure retry loop always returns on its final attempt")
+}
+
+fn map_helix_error(err: HelixDbError) -> MemoryError {
+    if err.error_code() == QueryErrorCode::WriterFencedCommitOutcomeUnknown {
+        tracing::error!(
+            error = %err,
+            "embedded helix-db writer was fenced by another writer"
+        );
+    }
+    backend_err(err)
+}
+
 fn composite_key(namespace: &str, record_id: &str) -> String {
     format!("{namespace}\0{record_id}")
 }
@@ -676,7 +771,9 @@ fn build_db_config(
     storage: &StorageConfig,
     cache_cfg: &HybridCacheConfig,
 ) -> Result<DbConfig> {
-    let config = source.embedded_default_config();
+    let config = source
+        .embedded_default_config()
+        .with_query_telemetry(QueryTelemetry::Disabled);
     if !matches!(storage, StorageConfig::S3 { .. }) || !cache_cfg.enabled {
         return Ok(config);
     }
@@ -733,24 +830,6 @@ fn build_db_config(
         },
     );
     Ok(config.with_cache(cache))
-}
-
-fn is_fenced_error(err: &HelixError) -> bool {
-    match err {
-        HelixError::EmbeddedError { code, .. } => code == FENCED_ERROR_CODE,
-        _ => err.to_string().contains(FENCED_ERROR_CODE),
-    }
-}
-
-fn extract_operation_id(val: &Value) -> Option<String> {
-    let kind = val.get("kind")?.as_str()?;
-    if matches!(kind, "accepted" | "existing_operation") {
-        return val
-            .get("operation_id")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-    }
-    None
 }
 
 fn parse_vector_hits(val: &Value) -> Vec<RecallHit> {
@@ -927,6 +1006,11 @@ mod tests {
         let backend = HelixContextBackend::open(&storage, &cache, ServiceMode::Writer, embedder)
             .await
             .unwrap();
+        assert_eq!(backend.storage_state(), StorageState::Open);
+        assert!(backend.is_ready());
+        assert!(backend.is_live());
+        assert!(!backend.is_fenced());
+        assert!(backend.describe().contains("helix-db v3.10.0"));
 
         assert!(backend.open("proj-a").await.unwrap().is_none());
         let store_a = backend.open_or_create("proj-a").await.unwrap();
@@ -999,10 +1083,17 @@ mod tests {
         // `create` wipes the namespace cleanly.
         let fresh_a = backend.create("proj-a").await.unwrap();
         assert_eq!(fresh_a.count().await.unwrap(), 0);
+
+        // Memtable flush and clean close transition storage state to Closed.
+        backend.flush_writer_memtable().await.unwrap();
+        backend.close().await.unwrap();
+        assert_eq!(backend.storage_state(), StorageState::Closed);
+        assert!(!backend.is_ready());
+        assert!(!backend.is_live());
     }
 
     #[tokio::test]
-    async fn disk_persistence_and_model_drift_refusal() {
+    async fn disk_persistence_handoff_flush_and_model_drift_refusal() {
         let dir = tempfile::tempdir().unwrap();
         let storage = StorageConfig::Disk {
             root: dir.path().to_owned(),
@@ -1024,6 +1115,8 @@ mod tests {
                 .put(vec![rec("r1", "helix embedded persists on disk", 42)])
                 .await
                 .unwrap();
+            backend.flush_writer_memtable().await.unwrap();
+            backend.close().await.unwrap();
         }
 
         // Reopen with same model/dim -> record survives.
@@ -1048,6 +1141,7 @@ mod tests {
                 .unwrap();
             assert_eq!(res.hits[0].id, "r1");
             assert_eq!(res.hits[0].timestamp, Some(42));
+            backend.close().await.unwrap();
         }
 
         // Reopen with a different model name -> `open` returns None, `open_or_create` refuses.
@@ -1061,6 +1155,7 @@ mod tests {
             assert!(backend.open("ns1").await.unwrap().is_none());
             let err = backend.open_or_create("ns1").await.err().expect("refused");
             assert!(err.to_string().contains("refusing to discard"), "{err}");
+            backend.close().await.unwrap();
         }
 
         // Open a read-only replica against the same persisted disk store: reads succeed, writes fail.
@@ -1086,7 +1181,57 @@ mod tests {
             assert_eq!(res.hits[0].id, "r1");
             assert!(reader.create("ns2").await.is_err());
             assert!(store.put(vec![rec("r2", "nope", 43)]).await.is_err());
+            assert!(reader.flush_writer_memtable().await.is_err());
+            reader.close().await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn writer_fencing_transitions_storage_state_and_probes() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = StorageConfig::Disk {
+            root: dir.path().to_owned(),
+            database: "fenced-db".into(),
+        };
+        let cache = HybridCacheConfig::default();
+
+        let first = HelixContextBackend::open(
+            &storage,
+            &cache,
+            ServiceMode::Writer,
+            Arc::new(HashEmbedder::new(64)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.storage_state(), StorageState::Open);
+        assert!(first.is_ready());
+        assert!(first.is_live());
+
+        // Opening a second writer on the same store fences the first writer.
+        let second = HelixContextBackend::open(
+            &storage,
+            &cache,
+            ServiceMode::Writer,
+            Arc::new(HashEmbedder::new(64)),
+        )
+        .await
+        .unwrap();
+
+        // Trigger or await SlateDB's fencing detection (either immediate on write or via manifest poll).
+        let _ = first.create("fenced-ns").await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !first.is_fenced() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(first.storage_state(), StorageState::Fenced);
+        assert!(first.is_fenced());
+        assert!(!first.is_ready());
+        // Liveness stays true while fenced to prevent supervisor restart fencing loops.
+        assert!(first.is_live());
+
+        assert_eq!(second.storage_state(), StorageState::Open);
+        assert!(second.is_ready());
+        second.close().await.unwrap();
     }
 
     #[test]

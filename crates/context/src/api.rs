@@ -5,15 +5,19 @@
 //!
 //! | method | path | |
 //! |--------|------|---|
-//! | GET | `/healthz` | liveness (no auth) |
-//! | GET | `/readyz` | readiness (`200` when ready, `503` if fenced) |
+//! | GET | `/healthz` | liveness (`200` on `open`/`fenced`, `503` on `failed`/`closed`; no auth) |
+//! | GET | `/readyz` | readiness (`200` when open & index authorities ready, `503` otherwise) |
 //! | GET | `/v1/meta` | backend description, model name, dimension, mode |
+//! | POST | `/v1/flush` | flush writer memtable to L0 for clean writer handoff (writer only) |
 //! | POST | `/v1/namespaces/{ns}/open` | check if namespace exists with matching model/dim |
 //! | POST | `/v1/namespaces/{ns}/create` | create/reset namespace (writer only) |
 //! | POST | `/v1/namespaces/{ns}/open-or-create` | open existing or create new (writer only) |
 //! | POST | `/v1/namespaces/{ns}/records` | embed and durably store records (writer only) |
 //! | POST | `/v1/namespaces/{ns}/recall` | semantic, lexical, or hybrid RRF recall |
 //! | GET | `/v1/namespaces/{ns}/count` | exact committed record count |
+//! | POST | `/v1/namespaces/{ns}/context/nodes` | upsert SDLC context nodes and edges (writer only) |
+//! | POST | `/v1/namespaces/{ns}/context/recall` | scoped hybrid/substring SDLC context recall |
+//! | GET | `/v1/namespaces/{ns}/context/lineage` | cross-stage incoming/outgoing node lineage |
 
 use std::sync::Arc;
 
@@ -23,6 +27,7 @@ use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use helix_db_engine::StorageState;
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
 use tower_http::trace::TraceLayer;
@@ -48,6 +53,7 @@ pub struct AppState {
 pub fn router(state: AppState) -> Router {
     let v1 = Router::new()
         .route("/meta", get(meta))
+        .route("/flush", post(flush))
         .route("/namespaces/{ns}/open", post(open_ns))
         .route("/namespaces/{ns}/create", post(create_ns))
         .route("/namespaces/{ns}/open-or-create", post(open_or_create_ns))
@@ -66,7 +72,7 @@ pub fn router(state: AppState) -> Router {
         .layer(from_fn_with_state(state.clone(), require_token));
 
     Router::new()
-        .route("/healthz", get(|| async { "ok" }))
+        .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .nest("/v1", v1)
         .layer(TraceLayer::new_for_http())
@@ -94,18 +100,57 @@ async fn require_token(
     }
 }
 
+async fn healthz(State(state): State<AppState>) -> Response {
+    if state.backend.is_live() {
+        return (StatusCode::OK, "ok").into_response();
+    }
+    let storage = state.backend.storage_state();
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(ErrorBody::new(
+            format!("storage_{}", storage.as_str()),
+            format!("embedded helix-db storage is {}", storage.as_str()),
+        )),
+    )
+        .into_response()
+}
+
 async fn readyz(State(state): State<AppState>) -> Response {
-    if state.backend.is_fenced() {
-        return (
+    match state.backend.storage_state() {
+        StorageState::Open if state.backend.is_ready() => (StatusCode::OK, "ready").into_response(),
+        StorageState::Open => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorBody::new(
+                "indexes_not_ready",
+                "embedded helix-db index runtime authorities are not ready",
+            )),
+        )
+            .into_response(),
+        StorageState::Fenced => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(ErrorBody::new(
                 "writer_fenced",
                 "embedded helix-db writer was fenced by another writer",
             )),
         )
-            .into_response();
+            .into_response(),
+        StorageState::Failed => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorBody::new(
+                "storage_failed",
+                "embedded helix-db storage closed after a background task failure",
+            )),
+        )
+            .into_response(),
+        StorageState::Closed => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorBody::new(
+                "storage_closed",
+                "embedded helix-db storage is closed",
+            )),
+        )
+            .into_response(),
     }
-    (StatusCode::OK, "ready").into_response()
 }
 
 async fn meta(State(state): State<AppState>) -> Json<MetaResponse> {
@@ -115,6 +160,11 @@ async fn meta(State(state): State<AppState>) -> Json<MetaResponse> {
         dimension: state.backend.dimension(),
         mode: state.backend.mode().as_str().to_owned(),
     })
+}
+
+async fn flush(State(state): State<AppState>) -> Result<StatusCode, ApiError> {
+    state.backend.flush_writer_memtable().await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn open_ns(
@@ -289,7 +339,7 @@ mod tests {
             .unwrap(),
         );
         let app = router(AppState {
-            backend,
+            backend: backend.clone(),
             token: Some(Arc::from("secret-context-token")),
         });
 
@@ -302,7 +352,7 @@ mod tests {
         let mut cfg = RemoteConfig::new(format!("http://{addr}"));
         cfg.token = Some("secret-context-token".into());
         let remote = RemoteMemoryBackend::connect(cfg).await.unwrap();
-        assert!(remote.describe().contains("helix-db"));
+        assert!(remote.describe().contains("helix-db v3.10.0"));
         assert!(remote.open("p-1").await.unwrap().is_none());
 
         let store = remote.open_or_create("p-1").await.unwrap();
@@ -340,6 +390,53 @@ mod tests {
         // Missing token must be rejected.
         let bad = RemoteMemoryBackend::connect(RemoteConfig::new(format!("http://{addr}"))).await;
         assert!(bad.is_err());
+
+        // Health, readiness, and handoff flush probes reflect live storage state.
+        let http = reqwest::Client::new();
+        assert_eq!(
+            http.get(format!("http://{addr}/healthz"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            http.get(format!("http://{addr}/readyz"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            http.post(format!("http://{addr}/v1/flush"))
+                .bearer_auth("secret-context-token")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+
+        // Once closed, both liveness and readiness report 503.
+        backend.close().await.unwrap();
+        assert_eq!(
+            http.get(format!("http://{addr}/healthz"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            http.get(format!("http://{addr}/readyz"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
 
         server.abort();
     }

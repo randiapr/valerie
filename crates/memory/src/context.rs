@@ -152,7 +152,7 @@ pub struct ContextRecallRequest {
     /// Restrict results to nodes touching at least one of these file paths (empty = all files).
     #[serde(default)]
     pub file_paths: Vec<String>,
-    /// Optional exact substring filter (backed by HelixDB `v3.9.0` substring index) for error
+    /// Optional exact substring filter (backed by HelixDB `v3.10.0` substring index) for error
     /// codes, CVEs, commit SHAs, or symbol names.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub substring: Option<String>,

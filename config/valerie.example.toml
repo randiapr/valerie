@@ -53,7 +53,7 @@ min_tokens = 1500
 
 [memory]
 # Long-term project memory for CLI sessions, delegated to the dedicated `valerie-context` service
-# (embedded HelixDB v3.9.0 + Qwen3-Embedding-0.6B ONNX). Omit `context_url` (or set
+# (embedded HelixDB v3.10.0 + Qwen3-Embedding-0.6B ONNX). Omit `context_url` (or set
 # `backend = "keyword"`) for an in-memory keyword fallback in local dev.
 enabled = true
 backend = "context"

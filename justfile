@@ -320,7 +320,7 @@ dashboard-serve:
 # native-rustfs replaces `just docker-rustfs-up` for a stack with no Docker at all: start it in one
 # terminal, then `just native-backend --config config/valerie.toml` in another.
 
-# valerie-context from source (embedded HelixDB v3.9.0 + Qwen3-Embedding-0.6B): `just native-context --config config/context.toml`
+# valerie-context from source (embedded HelixDB v3.10.0 + Qwen3-Embedding-0.6B): `just native-context --config config/context.toml`
 [group('native')]
 [positional-arguments]
 native-context *args: incremental-guard

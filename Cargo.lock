@@ -51,7 +51,6 @@ checksum = "54dae3d1d7b8956f3506c4e999a74e77f932a59153ccf38ab8cf96db74bb9dc0"
 dependencies = [
  "cfg-if",
  "const-random",
- "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -2324,7 +2323,7 @@ checksum = "46c4cf71a36b46dcfc00e5014c0c20ccad2b1b6a008304d7d57d2749b2d41b3d"
 [[package]]
 name = "db"
 version = "0.1.0"
-source = "git+https://github.com/HelixDB/helix-db.git?tag=v3.9.0#77928381a6297b771a39012afadb39ffc547475d"
+source = "git+https://github.com/HelixDB/helix-db.git?tag=v3.10.0#7c9874a0092ffa65fd84241334cddbce06aa24f9"
 dependencies = [
  "arc-swap",
  "arrayvec",
@@ -2359,7 +2358,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
- "simd-json",
+ "simd-json 0.18.1",
  "siphasher",
  "slatedb",
  "stable_deref_trait",
@@ -3312,20 +3311,20 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 [[package]]
 name = "helix-ast"
 version = "0.3.0"
-source = "git+https://github.com/HelixDB/helix-db.git?tag=v3.9.0#77928381a6297b771a39012afadb39ffc547475d"
+source = "git+https://github.com/HelixDB/helix-db.git?tag=v3.10.0#7c9874a0092ffa65fd84241334cddbce06aa24f9"
 dependencies = [
  "bumpalo",
  "chrono",
  "helix-ast-arena-derive",
  "serde",
  "serde_json",
- "simd-json",
+ "simd-json 0.18.1",
 ]
 
 [[package]]
 name = "helix-ast-arena-derive"
 version = "0.1.0"
-source = "git+https://github.com/HelixDB/helix-db.git?tag=v3.9.0#77928381a6297b771a39012afadb39ffc547475d"
+source = "git+https://github.com/HelixDB/helix-db.git?tag=v3.10.0#7c9874a0092ffa65fd84241334cddbce06aa24f9"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3335,7 +3334,7 @@ dependencies = [
 [[package]]
 name = "helix-cypher"
 version = "0.1.0"
-source = "git+https://github.com/HelixDB/helix-db.git?tag=v3.9.0#77928381a6297b771a39012afadb39ffc547475d"
+source = "git+https://github.com/HelixDB/helix-db.git?tag=v3.10.0#7c9874a0092ffa65fd84241334cddbce06aa24f9"
 dependencies = [
  "helix-ast",
  "helix-grep",
@@ -3349,7 +3348,7 @@ dependencies = [
 [[package]]
 name = "helix-db"
 version = "4.1.0"
-source = "git+https://github.com/HelixDB/helix-db.git?tag=v3.9.0#77928381a6297b771a39012afadb39ffc547475d"
+source = "git+https://github.com/HelixDB/helix-db.git?tag=v3.10.0#7c9874a0092ffa65fd84241334cddbce06aa24f9"
 dependencies = [
  "chrono",
  "db",
@@ -3359,7 +3358,7 @@ dependencies = [
  "reqwest 0.13.5",
  "serde",
  "serde_json",
- "simd-json",
+ "simd-json 0.18.1",
  "thiserror 2.0.21",
  "tokio",
  "uuid",
@@ -3368,7 +3367,7 @@ dependencies = [
 [[package]]
 name = "helix-dsl-macros"
 version = "0.4.0"
-source = "git+https://github.com/HelixDB/helix-db.git?tag=v3.9.0#77928381a6297b771a39012afadb39ffc547475d"
+source = "git+https://github.com/HelixDB/helix-db.git?tag=v3.10.0#7c9874a0092ffa65fd84241334cddbce06aa24f9"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3378,7 +3377,7 @@ dependencies = [
 [[package]]
 name = "helix-graph-algorithms"
 version = "0.2.0"
-source = "git+https://github.com/HelixDB/helix-db.git?tag=v3.9.0#77928381a6297b771a39012afadb39ffc547475d"
+source = "git+https://github.com/HelixDB/helix-db.git?tag=v3.10.0#7c9874a0092ffa65fd84241334cddbce06aa24f9"
 dependencies = [
  "serde",
  "serde_json",
@@ -3388,7 +3387,7 @@ dependencies = [
 [[package]]
 name = "helix-grep"
 version = "0.1.0"
-source = "git+https://github.com/HelixDB/helix-db.git?tag=v3.9.0#77928381a6297b771a39012afadb39ffc547475d"
+source = "git+https://github.com/HelixDB/helix-db.git?tag=v3.10.0#7c9874a0092ffa65fd84241334cddbce06aa24f9"
 dependencies = [
  "memchr",
  "regex-automata",
@@ -3407,7 +3406,7 @@ dependencies = [
 [[package]]
 name = "helix-planner"
 version = "0.1.0"
-source = "git+https://github.com/HelixDB/helix-db.git?tag=v3.9.0#77928381a6297b771a39012afadb39ffc547475d"
+source = "git+https://github.com/HelixDB/helix-db.git?tag=v3.10.0#7c9874a0092ffa65fd84241334cddbce06aa24f9"
 dependencies = [
  "chrono",
  "helix-ast",
@@ -3421,7 +3420,7 @@ dependencies = [
 [[package]]
 name = "helix-value-semantics"
 version = "0.1.0"
-source = "git+https://github.com/HelixDB/helix-db.git?tag=v3.9.0#77928381a6297b771a39012afadb39ffc547475d"
+source = "git+https://github.com/HelixDB/helix-db.git?tag=v3.10.0#7c9874a0092ffa65fd84241334cddbce06aa24f9"
 
 [[package]]
 name = "hermit-abi"
@@ -5970,11 +5969,11 @@ dependencies = [
 
 [[package]]
 name = "rand_xoshiro"
-version = "0.7.0"
+version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f703f4665700daf5512dcca5f43afa6af89f09db47fb56be587f80636bda2d41"
+checksum = "905ba3ffb2d41441ed3382287a8c9d7cde1bdf49c33db808956e9f01ebb13436"
 dependencies = [
- "rand_core 0.9.5",
+ "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -7152,6 +7151,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "simd-json"
+version = "0.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e8f2e4d523646f7da6dde3983bd18ede0babc21c258ab708b3dd93ea0259719d"
+dependencies = [
+ "halfbrown",
+ "serde",
+ "serde_json",
+ "simdutf8",
+ "value-trait",
+]
+
+[[package]]
 name = "simd_cesu8"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7196,8 +7208,8 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "slatedb"
-version = "0.17.0"
-source = "git+https://github.com/HelixDB/slatedb.git?rev=918abde5cb9f14ff2d97423370f444016a7f5bda#918abde5cb9f14ff2d97423370f444016a7f5bda"
+version = "0.18.1"
+source = "git+https://github.com/HelixDB/slatedb.git?rev=573d1248bba85107fe0f330847d0730c27b8d7d4#573d1248bba85107fe0f330847d0730c27b8d7d4"
 dependencies = [
  "async-channel",
  "async-trait",
@@ -7221,11 +7233,12 @@ dependencies = [
  "object_store 0.14.2",
  "ouroboros",
  "parking_lot",
- "rand 0.9.5",
+ "rand 0.10.4",
  "serde",
  "serde_json",
  "siphasher",
  "slatedb-common",
+ "slatedb-mirror",
  "slatedb-txn-obj",
  "smallvec 1.16.6",
  "sysinfo",
@@ -7237,18 +7250,22 @@ dependencies = [
  "url",
  "uuid",
  "walkdir",
- "zstd 0.13.6",
+ "zstd 0.14.5",
 ]
 
 [[package]]
 name = "slatedb-common"
-version = "0.17.0"
-source = "git+https://github.com/HelixDB/slatedb.git?rev=918abde5cb9f14ff2d97423370f444016a7f5bda#918abde5cb9f14ff2d97423370f444016a7f5bda"
+version = "0.18.1"
+source = "git+https://github.com/HelixDB/slatedb.git?rev=573d1248bba85107fe0f330847d0730c27b8d7d4#573d1248bba85107fe0f330847d0730c27b8d7d4"
 dependencies = [
+ "async-trait",
+ "bytes",
  "chrono",
  "log",
+ "lru 0.18.5",
  "object_store 0.14.2",
- "rand 0.9.5",
+ "parking_lot",
+ "rand 0.10.4",
  "rand_xoshiro",
  "serde",
  "thread_local",
@@ -7256,9 +7273,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "slatedb-mirror"
+version = "0.18.1"
+source = "git+https://github.com/HelixDB/slatedb.git?rev=573d1248bba85107fe0f330847d0730c27b8d7d4#573d1248bba85107fe0f330847d0730c27b8d7d4"
+dependencies = [
+ "async-trait",
+ "backon",
+ "bytes",
+ "chrono",
+ "futures",
+ "hex",
+ "log",
+ "md-5 0.11.0",
+ "object_store 0.14.2",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "slatedb-common",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "slatedb-txn-obj"
-version = "0.17.0"
-source = "git+https://github.com/HelixDB/slatedb.git?rev=918abde5cb9f14ff2d97423370f444016a7f5bda#918abde5cb9f14ff2d97423370f444016a7f5bda"
+version = "0.18.1"
+source = "git+https://github.com/HelixDB/slatedb.git?rev=573d1248bba85107fe0f330847d0730c27b8d7d4#573d1248bba85107fe0f330847d0730c27b8d7d4"
 dependencies = [
  "async-trait",
  "bytes",
@@ -7706,7 +7746,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -8549,7 +8589,7 @@ dependencies = [
 
 [[package]]
 name = "valerie-backend"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -8593,7 +8633,7 @@ dependencies = [
 
 [[package]]
 name = "valerie-bench"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -8613,7 +8653,7 @@ dependencies = [
 
 [[package]]
 name = "valerie-cli"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "anyhow",
  "axum",
@@ -8642,7 +8682,7 @@ dependencies = [
 
 [[package]]
 name = "valerie-compression"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "futures",
  "jiff 1.1.1",
@@ -8658,7 +8698,7 @@ dependencies = [
 
 [[package]]
 name = "valerie-context"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8666,9 +8706,10 @@ dependencies = [
  "clap",
  "db",
  "helix-db",
+ "reqwest 0.13.5",
  "serde",
  "serde_json",
- "simd-json",
+ "simd-json 0.19.0",
  "subtle",
  "tempfile",
  "tokio",
@@ -8681,7 +8722,7 @@ dependencies = [
 
 [[package]]
 name = "valerie-core"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "axum",
  "futures",
@@ -8701,7 +8742,7 @@ dependencies = [
 
 [[package]]
 name = "valerie-dashboard"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "console_error_panic_hook",
  "futures",
@@ -8718,7 +8759,7 @@ dependencies = [
 
 [[package]]
 name = "valerie-memory"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "async-trait",
  "futures",
@@ -8735,7 +8776,7 @@ dependencies = [
 
 [[package]]
 name = "valerie-runner"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8760,7 +8801,7 @@ dependencies = [
 
 [[package]]
 name = "valerie-storage"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8782,7 +8823,7 @@ dependencies = [
 
 [[package]]
 name = "valerie-types"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "jiff 1.1.1",
  "serde",

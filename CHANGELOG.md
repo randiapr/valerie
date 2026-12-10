@@ -10,6 +10,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and valerie adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (pre-1.0: MINOR bumps may include breaking changes).
 
+## [0.7.3] - 2026-12-10
+
+### Changed
+
+- `valerie-context`:
+  - Upgraded embedded `helix-db` and `db` (`helix-db-engine`) from `v3.9.0` to `v3.10.0` (SlateDB
+    `v0.18.1`, hybrid post-quantum `rustls`, batched pull-filter/expansion reads, 1M ID leases, and
+    per-root write-batch planning).
+  - Switched `HelixContextBackend` to hold `Arc<HelixDB>` directly with explicit
+    `QueryTelemetry::Disabled`, typed `IndexDdlReceipt`/`IndexOperationStatus` lifecycle handling,
+    and bounded exponential-backoff retry on transient `index_backpressure` errors.
+  - Replaced reactive string-matched fencing detection with zero-I/O SlateDB `StorageState` checks
+    on `/healthz` (stays `200` while `fenced` to prevent supervisor restart-fencing loops; `503` on
+    `failed`/`closed`) and `/readyz` (`200` only when `open` and index authorities are ready), added
+    clean `backend.close()` on graceful shutdown, and exposed writer-only `POST /v1/flush`
+    (`flush_writer_memtable`) for clean writer handoff.
+  - Refined the SDLC context graph (`crates/context/src/sdlc.rs`) with unique equality edge indexes
+    (`SUPERSEDES`, `RESOLVED_BY` on `ns_edge_key`), batched lookup-guarded `upsert_nodes` and
+    idempotent edge writes, exact traversal-scoped prefiltered vector/BM25/substring recall, and
+    single-roundtrip `lineage` traversal via row bindings.
+
 ## [0.7.2] - 2026-12-09
 
 ### Changed

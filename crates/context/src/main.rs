@@ -7,11 +7,11 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::Context;
 use clap::Parser;
+use helix_db_engine::StorageState;
 use tracing_subscriber::EnvFilter;
 use valerie_context::api::{AppState, router};
 use valerie_context::config::{Config, ENV_CONTEXT_TOKEN, ServiceMode};
@@ -71,7 +71,7 @@ async fn main() -> anyhow::Result<()> {
             .context("loading Qwen3-Embedding-0.6B ONNX embedder")?,
     );
 
-    tracing::info!(mode = cfg.mode.as_str(), "opening embedded HelixDB v3.9.0");
+    tracing::info!(mode = cfg.mode.as_str(), "opening embedded HelixDB v3.10.0");
     let backend = Arc::new(
         HelixContextBackend::open(&cfg.storage, &cfg.cache, cfg.mode, embedder)
             .await
@@ -89,21 +89,24 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    let fenced = backend.fenced_flag();
-    let app = router(AppState { backend, token });
+    let app = router(AppState {
+        backend: backend.clone(),
+        token,
+    });
 
     let listener = tokio::net::TcpListener::bind(cfg.listen)
         .await
         .with_context(|| format!("binding {}", cfg.listen))?;
     tracing::info!(addr = %cfg.listen, "listening");
 
+    let monitor = backend.clone();
     let shutdown = async move {
         tokio::select! {
             _ = shutdown_signal() => {
                 tracing::info!("shutdown signal received");
             }
-            _ = wait_until_fenced(fenced.clone()) => {
-                tracing::error!("exiting because embedded helix-db writer was fenced");
+            _ = wait_until_storage_failed(monitor) => {
+                tracing::error!("exiting because embedded helix-db storage failed");
             }
         }
     };
@@ -112,13 +115,34 @@ async fn main() -> anyhow::Result<()> {
         .with_graceful_shutdown(shutdown)
         .await?;
 
+    if let Err(err) = backend.close().await {
+        tracing::warn!(error = %err, "error closing embedded HelixDB during shutdown");
+    }
+
     Ok(())
 }
 
-async fn wait_until_fenced(fenced: Arc<std::sync::atomic::AtomicBool>) {
+/// Monitors SlateDB's storage state without I/O.
+///
+/// Matches HelixDB's server contract: a `Fenced` writer logs once and stays alive (with `/readyz`
+/// returning `503` and `/healthz` returning `200`) so container supervisors do not restart it into
+/// a fencing loop against the replacement writer. Only `Failed` triggers process exit.
+async fn wait_until_storage_failed(backend: Arc<HelixContextBackend>) {
+    let mut logged_fenced = false;
     loop {
-        if fenced.load(Ordering::Acquire) {
-            return;
+        match backend.storage_state() {
+            StorageState::Open => {}
+            StorageState::Fenced => {
+                if !logged_fenced {
+                    logged_fenced = true;
+                    tracing::error!(
+                        "embedded helix-db writer was fenced by a newer writer; /readyz now \
+                         returns 503 while /healthz stays 200 to prevent restart fencing loops"
+                    );
+                }
+            }
+            StorageState::Failed => return,
+            StorageState::Closed => return,
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }

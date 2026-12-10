@@ -36,7 +36,7 @@ enabled = true
 min_tokens = 1500
 
 [memory]
-# Delegated to the dedicated `valerie-context` service (embedded HelixDB v3.9.0 on RustFS +
+# Delegated to the dedicated `valerie-context` service (embedded HelixDB v3.10.0 on RustFS +
 # Qwen3-Embedding-0.6B INT8 ONNX) so compute and storage stay decoupled.
 enabled = true
 backend = "context"

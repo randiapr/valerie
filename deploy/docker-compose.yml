@@ -1,6 +1,6 @@
 # valerie in Docker (decoupled compute and storage, prebuilt GHCR images):
 #   - rustfs + rustfs-init: S3-compatible object store and one-shot bucket init (Iceberg + HelixDB)
-#   - context: dedicated `valerie-context` service (embedded HelixDB v3.9.0 + Qwen3-Embedding-0.6B)
+#   - context: dedicated `valerie-context` service (embedded HelixDB v3.10.0 + Qwen3-Embedding-0.6B)
 #   - runner: ephemeral `valerie-runner` compute worker for server-side runs (sh, git, Apache-2.0 rtk)
 #   - backend: API, model gateway with compression engine, Iceberg/auth storage client, dashboard at /
 #   - bench (profile `bench`): on-demand LoCoMo retrieval/QA benchmark against `context`
@@ -63,7 +63,7 @@ services:
         && rc bucket create --ignore-existing "local/$$HELIX_BUCKET"
     restart: "no"
 
-  # Dedicated context & memory service: embedded HelixDB v3.9.0 (SlateDB on RustFS + bounded
+  # Dedicated context & memory service: embedded HelixDB v3.10.0 (SlateDB on RustFS + bounded
   # local NVMe hybrid cache) + in-process Qwen3-Embedding-0.6B INT8 ONNX.
   context:
     image: ghcr.io/randiapr/valerie-context:${VALERIE_IMAGE_TAG:-latest}

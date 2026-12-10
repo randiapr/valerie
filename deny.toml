@@ -25,7 +25,7 @@ allow = [
     "Zlib",
 ]
 
-# Five internal workspace sub-crates of `HelixDB/helix-db` v3.9.0 omit `license = "Apache-2.0"` in
+# Five internal workspace sub-crates of `HelixDB/helix-db` v3.10.0 omit `license = "Apache-2.0"` in
 # their individual Cargo.toml files even though the repository root `LICENSE` is Apache-2.0.
 [[licenses.clarify]]
 crate = "db@0.1.0"
@@ -61,7 +61,7 @@ allow-wildcard-paths = true
 multiple-versions = "allow"
 
 [sources]
-# Everything comes from crates.io, except `helix-db` v3.9.0 (`embedded` feature is not published
+# Everything comes from crates.io, except `helix-db` v3.10.0 (`embedded` feature is not published
 # to crates.io) + its `slatedb` fork, isolated inside the dedicated `crates/context` service.
 unknown-git = "deny"
 unknown-registry = "deny"
