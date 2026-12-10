@@ -16,7 +16,7 @@ crates/
   storage/    valerie-storage    shared storage: append-only Iceberg tables + objects on RustFS (S3)
   compression/ valerie-compression  token compression of tool output in model calls (originals on RustFS)
   backend/    valerie-backend    axum API, model gateway, accounts, run orchestration, its Iceberg tables
-  context/    valerie-context    dedicated memory & SDLC context graph service (embedded HelixDB v3.9.0 + Qwen3-Embedding-0.6B)
+  context/    valerie-context    dedicated memory & SDLC context graph service (embedded HelixDB v3.10.0 + Qwen3-Embedding-0.6B)
   runner/     valerie-runner     ephemeral compute worker for decoupled server-side runs (sh, git, Apache-2.0 rtk)
   cli/        valerie-cli        `valerie` binary: interactive sessions, login, run history
   dashboard/  valerie-dashboard  Leptos CSR web UI (trunk), served by the backend
@@ -26,6 +26,78 @@ deploy/       docker-compose (GHCR images) & docker-compose.local (local builds)
 config/       example backend and context configs
 docs/         test reports
 justfile      dev tasks (`just` lists them)
+```
+
+## Crate architecture
+
+Solid arrows show workspace crate dependencies (crates using `valerie-core` also depend on
+`valerie-types` directly); dashed arrows show runtime HTTP/SSE calls between binaries.
+
+```mermaid
+flowchart TB
+    subgraph clients["Clients & UI"]
+        cli["`**valerie-cli** (crates/cli)
+        Interactive terminal binary: PKCE browser login,
+        folder trust, local agent loop, event uploads & run history`"]
+        dashboard["`**valerie-dashboard** (crates/dashboard)
+        Leptos CSR web UI (WASM): live SSE run viewer,
+        usage analytics, RBAC user admin & LLM settings`"]
+        bench["`**valerie-bench** (crates/bench)
+        LoCoMo memory benchmark harness: RAG/full QA,
+        retrieval-only recall & Porter-stemmed F1 scoring`"]
+    end
+
+    subgraph services["Services & Workers"]
+        backend["`**valerie-backend** (crates/backend, :8787)
+        Axum API, model gateway (Anthropic/Gemini), auth/RBAC,
+        encrypted LLM settings, run orchestration & Iceberg tables`"]
+        runner["`**valerie-runner** (crates/runner, :8791)
+        Ephemeral server-side compute worker: temp git clone,
+        sh/git/Apache-2.0 rtk & NDJSON event stream`"]
+        context["`**valerie-context** (crates/context, :8789)
+        Memory & SDLC context graph service: embedded HelixDB v3.10.0
+        (HNSW, BM25, substring index) + Qwen3 ONNX`"]
+    end
+
+    subgraph libs["Shared Libraries"]
+        core["`**valerie-core** (crates/core)
+        Rig agent runtime, confined workspace tools
+        (Read, shell, retrieve, remember), local rtk, pricing & LLM client`"]
+        compression["`**valerie-compression** (crates/compression)
+        Deterministic tool-output compressor for Anthropic/Gemini;
+        stores originals on RustFS & compressed_blocks table`"]
+        storage["`**valerie-storage** (crates/storage)
+        Shared storage: S3 ObjectCatalog, TableDef bootstrap,
+        buffered TableWriter, DataFusion Query & ObjectStore`"]
+        memory["`**valerie-memory** (crates/memory)
+        MemoryStore & ContextGraphStore traits, SDLC DTOs,
+        Qwen3-Embedding-0.6B ONNX, remote client & keyword fallback`"]
+        types["`**valerie-types** (crates/types)
+        WASM-compatible API DTOs, AgentEvent, RunId (UUIDv7),
+        RBAC Role/Permission & project_key normalization`"]
+    end
+
+    %% Runtime HTTP/SSE interactions
+    cli -. "HTTP / SSE / LLM gateway" .-> backend
+    dashboard -. "REST / SSE (/api)" .-> backend
+    backend -. "POST /v1/runs (NDJSON)" .-> runner
+    backend -. "HTTP memory & SDLC graph" .-> context
+    bench -. "HTTP recall & ingest" .-> context
+
+    %% Workspace crate dependencies
+    cli --> core
+    dashboard --> types
+    bench --> core
+    bench --> memory
+    backend --> core
+    backend --> compression
+    backend --> storage
+    backend --> memory
+    runner --> core
+    context --> memory
+    core --> types
+    compression --> storage
+    compression --> types
 ```
 
 ## A session, step by step
@@ -93,7 +165,7 @@ key and needs no local rtk.
   - Before each turn, notes recalled from earlier sessions go in front of the user's message.
     After it, the turn is stored verbatim: what the user typed and the final reply, with
     recognizable secrets masked.
-  - Served by the dedicated `valerie-context` service (embedded HelixDB `v3.9.0` backed by
+  - Served by the dedicated `valerie-context` service (embedded HelixDB `v3.10.0` backed by
     RustFS/S3 with bounded NVMe hybrid caches + in-process `Qwen3-Embedding-0.6B` INT8 ONNX @ 768d,
     hybrid cosine HNSW + BM25 RRF retrieval, top 5, plus SDLC graph edges and substring index).
     Supports a single `--mode writer` and horizontal `--mode reader` replicas. Local in-memory
@@ -171,7 +243,7 @@ Active runs and open sessions are served from memory, so the dashboard never wai
 
 **Project memory is stored in Iceberg and indexed by `valerie-context`.**
 - Every memory record goes to the `memories` table, which lives on RustFS with the others.
-- `valerie-context` persists its embedded HelixDB `v3.9.0` graph, HNSW vector index, and BM25/substring
+- `valerie-context` persists its embedded HelixDB `v3.10.0` graph, HNSW vector index, and BM25/substring
   indexes on RustFS (`valerie-helix` bucket via SlateDB) with bounded local NVMe hybrid caches.
 - The first time a project's memory is opened, the backend rebuilds the namespace in
   `valerie-context` from the `memories` Iceberg table when the namespace is missing, unusable
@@ -197,6 +269,271 @@ warehouse bucket with RustFS's `rc` client. `just docker-rustfs-up` waits for th
 does. [`docs/smoke-test-storage-2026-11-26.md`](docs/smoke-test-storage-2026-11-26.md) covers an
 end-to-end run of this stack.
 
+## Entity relationship diagrams
+
+### System-wide overview
+
+Cross-store relationships spanning built-in accounts, append-only Iceberg tables, plain RustFS objects,
+and the embedded HelixDB memory/SDLC graph in `valerie-context`.
+
+```mermaid
+erDiagram
+    direction LR
+
+    ORGANIZATION ||--|{ USER : "contains"
+    USER ||--o{ CLI_TOKEN : "authenticates with"
+    USER ||--o{ LOGIN_CODE : "redeems"
+    USER |o..o{ LLM_SETTINGS : "updates (updated_by)"
+    USER |o..o{ RUNS : "initiates (actor)"
+    USER |o..o{ MEMORIES : "authors (actor)"
+
+    RUNS ||--o{ RUN_EVENTS : "emits"
+    RUNS ||--o{ MODEL_USAGE : "incurs"
+    RUNS ||--o{ RTK_SAVINGS : "records"
+    RUNS ||--o{ COMPRESSED_BLOCKS : "shortens tool output"
+    RUNS |o..o{ MEMORIES : "produces"
+
+    COMPRESSED_BLOCKS ||--|| COMPRESSED_OBJECT : "references original"
+
+    MEMORIES }o..|| NAMESPACE_META : "scoped by namespace"
+    MEMORIES ||..o| MEMORY_RECORD : "rebuilt into index"
+
+    NAMESPACE_META ||--o{ MEMORY_RECORD : "partitions"
+    NAMESPACE_META ||--o{ CONTEXT_NODE : "partitions"
+    CONTEXT_NODE ||--o{ CONTEXT_EDGE : "source_id"
+    CONTEXT_NODE ||--o{ CONTEXT_EDGE : "target_id"
+```
+
+### Iceberg warehouse & compression object store
+
+Defined in [`crates/backend/src/storage/schema.rs`](crates/backend/src/storage/schema.rs) and
+[`crates/compression/src/store.rs`](crates/compression/src/store.rs). All 6 tables live in the
+`valerie` namespace, are append-only, and are partitioned by `day(ts)`.
+
+```mermaid
+erDiagram
+    RUNS ||--o{ RUN_EVENTS : "has events"
+    RUNS ||--o{ MODEL_USAGE : "has model calls"
+    RUNS ||--o{ RTK_SAVINGS : "has token savings"
+    RUNS ||--o{ COMPRESSED_BLOCKS : "has compressed outputs"
+    RUNS |o..o{ MEMORIES : "generates memories"
+    COMPRESSED_BLOCKS ||--|| COMPRESSED_OBJECT : "stored at object_key"
+
+    RUNS {
+        string run_id PK "UUIDv7, composite PK with seq"
+        long seq PK "Status transition seq; latest row wins"
+        timestamptz ts "Partition day(ts)"
+        string status "queued | running | succeeded | failed | cancelled"
+        string source "cli | backend"
+        string actor FK "Nullable; signed-in user email"
+        string prompt "Prompt or session title"
+        string model "Target model id"
+        string workspace "Nullable; workspace path"
+        string repo "Nullable; normalized project_key or local folder id"
+        string error "Nullable; failure reason"
+    }
+
+    RUN_EVENTS {
+        string run_id PK, FK "References RUNS.run_id"
+        long seq PK "Monotonic event sequence per run"
+        timestamptz ts "Partition day(ts)"
+        string kind "AgentEvent discriminant"
+        string tool_name "Nullable; set for ToolCall and ToolResult"
+        string payload "Full serialized AgentEvent JSON"
+        long output_bytes "Nullable; ToolResult byte length"
+        int exit_code "Nullable; shell exit code"
+        boolean rtk_rewritten "Nullable; rewritten by local rtk"
+    }
+
+    MODEL_USAGE {
+        string run_id FK "References RUNS.run_id"
+        timestamptz ts "Partition day(ts)"
+        string provider "anthropic | google | other"
+        string model "Model identifier"
+        long input_tokens "Prompt input tokens"
+        long output_tokens "Completion output tokens"
+        long cache_read_tokens "Prompt cache read tokens"
+        long cache_write_tokens "Prompt cache write tokens"
+        decimal cost_usd "decimal(18,6) in USD (micro-dollars)"
+    }
+
+    RTK_SAVINGS {
+        string run_id FK "References RUNS.run_id"
+        timestamptz ts "Partition day(ts)"
+        long commands "Compacted commands or gateway calls"
+        long input_tokens "Original token count"
+        long output_tokens "Compacted token count"
+        long saved_tokens "Net tokens saved"
+    }
+
+    MEMORIES {
+        string namespace PK "p-hash shared project or u-hash private scope"
+        string record_id PK "Unique in namespace, e.g. run/turn/user or run/fact/id"
+        timestamptz ts "Partition day(ts)"
+        string kind "user | assistant | fact"
+        string text "Attributed content with secrets masked"
+        string project "Normalized project_key or local folder id"
+        string run_id FK "Nullable; originating RUNS.run_id"
+        string actor FK "Nullable; signed-in user email"
+    }
+
+    COMPRESSED_BLOCKS {
+        string run_id PK, FK "References RUNS.run_id"
+        string block_id PK "SHA-256[..8] hex of original output"
+        timestamptz ts "Partition day(ts)"
+        string tool "Nullable; tool name"
+        string vendor "anthropic | google"
+        string shape "json | dense | nested | repetitive | flat | mixed"
+        string strategy "outline | head-tail | json | char-window"
+        long original_tokens "Estimated tokens before compression"
+        long compressed_tokens "Estimated tokens after compression"
+        string object_key FK "compression/v1/run_id/block_id"
+    }
+
+    COMPRESSED_OBJECT {
+        string object_key PK "warehouse/objects/compression/v1/run_id/block_id"
+        bytes payload "Original uncompressed tool output"
+    }
+```
+
+### Authentication & model gateway settings
+
+Defined in [`crates/backend/src/auth/mod.rs`](crates/backend/src/auth/mod.rs) (`<warehouse>/auth/`)
+and [`crates/backend/src/gateway/settings.rs`](crates/backend/src/gateway/settings.rs)
+(`<warehouse>/settings/llm.json`). Stored as JSON objects on RustFS/S3 with conditional ETag writes
+(`If-None-Match` / `If-Match`).
+
+```mermaid
+erDiagram
+    ORGANIZATION ||--|{ USER : "has members"
+    USER ||--o{ CLI_TOKEN : "owns"
+    USER ||--o{ USER_TOKEN_INDEX : "indexed by"
+    CLI_TOKEN ||--|| USER_TOKEN_INDEX : "referenced by"
+    USER ||--o{ LOGIN_CODE : "requests PKCE login"
+    USER |o..o{ LLM_SETTINGS : "last updated_by"
+    LLM_SETTINGS ||--o{ ENCRYPTED_SECRET : "embeds provider keys"
+
+    ORGANIZATION {
+        string slug PK "URL-safe slug (auth/organization.json)"
+        string name "Organization display name"
+        long created_at "Unix epoch seconds"
+    }
+
+    USER {
+        string email PK "Normalized lowercase email; key sha256(email).json"
+        string name "Display name"
+        string password_hash "Argon2id PHC string"
+        string role "member | lead | head | admin"
+        boolean disabled "Account disabled flag"
+        long token_generation "Monotonic bulk-revocation watermark"
+        long created_at "Unix epoch seconds"
+    }
+
+    CLI_TOKEN {
+        string token_hash PK "SHA-256 hex of 256-bit vlr_ token"
+        string email FK "References USER.email"
+        string label "Human-readable token label"
+        long created_at "Unix epoch seconds"
+        long expires_at "Unix epoch seconds (default 90d)"
+        long last_used_at "Nullable; Unix epoch seconds"
+        boolean revoked "Individual revocation flag"
+        long generation "Revoked if less than USER.token_generation"
+    }
+
+    USER_TOKEN_INDEX {
+        string email_hash PK, FK "SHA-256 hex of USER.email"
+        string token_hash PK, FK "SHA-256 hex of CLI_TOKEN"
+    }
+
+    LOGIN_CODE {
+        string code_hash PK "SHA-256 hex of single-use PKCE code"
+        string email FK "References USER.email"
+        string challenge "PKCE code challenge"
+        int port "CLI loopback callback port"
+        long expires_at "Unix epoch seconds (60s TTL)"
+        boolean used "Single-use flag"
+        string redeemed_by "Nullable; unique redemption attempt id"
+    }
+
+    LLM_SETTINGS {
+        string key PK "Singleton settings/llm.json"
+        int version "Document schema version (1)"
+        string anthropic_upstream "Anthropic base URL"
+        string google_upstream "Gemini base URL"
+        string[] allowed_models "Model allow-list patterns"
+        long max_tokens_cap "Max output tokens cap"
+        long session_idle_timeout_secs "CLI idle reaper timeout"
+        long updated_at "Nullable; Unix epoch seconds"
+        string updated_by FK "Nullable; admin USER.email"
+    }
+
+    ENCRYPTED_SECRET {
+        string provider PK "anthropic_api_key | google_api_key"
+        int v "Envelope version (1)"
+        string kid "16-char hex MasterKey fingerprint"
+        string nonce "12-byte base64url AES-256-GCM nonce"
+        string ciphertext "Base64url AES-256-GCM ciphertext with field AAD"
+        string hint "Non-secret masked display hint"
+    }
+```
+
+### Long-term memory & SDLC context graph (`valerie-context`)
+
+Defined in [`crates/context/src/helix.rs`](crates/context/src/helix.rs),
+[`crates/context/src/sdlc.rs`](crates/context/src/sdlc.rs), and
+[`crates/memory/src/context.rs`](crates/memory/src/context.rs). Persisted in embedded HelixDB
+`v3.10.0` on RustFS (`valerie-helix` via SlateDB) with 768d `Qwen3-Embedding-0.6B` HNSW vectors,
+Tantivy BM25 text indexes, and substring indexes.
+
+```mermaid
+erDiagram
+    NAMESPACE_META ||--o{ MEMORY_RECORD : "indexes turns and facts"
+    NAMESPACE_META ||--o{ CONTEXT_NODE : "scopes SDLC nodes"
+    CONTEXT_NODE ||--o{ CONTEXT_EDGE : "outgoing (source_id)"
+    CONTEXT_NODE ||--o{ CONTEXT_EDGE : "incoming (target_id)"
+
+    NAMESPACE_META {
+        string namespace PK "Unique index; p-hash shared or u-hash private"
+        int format "Schema format version (1)"
+        string model "Embedding model (Qwen3-Embedding-0.6B)"
+        int dim "Embedding vector dimension (768)"
+    }
+
+    MEMORY_RECORD {
+        string ns_record_id PK "Unique index; composite namespace + record_id"
+        string namespace FK "Tenant partition key (NAMESPACE_META.namespace)"
+        string record_id UK "Matches Iceberg MEMORIES.record_id"
+        string text "Tantivy BM25 indexed content"
+        float32[] embedding "768d cosine HNSW vector"
+        boolean active "Active flag"
+        long timestamp "Nullable; Unix epoch seconds"
+    }
+
+    CONTEXT_NODE {
+        string ns_node_id PK "Unique index; composite namespace + node_id"
+        string namespace FK "Tenant partition key (NAMESPACE_META.namespace)"
+        string node_id UK "Caller ID, e.g. plan/adr-12 or sec/cve-2026-1234"
+        string stage "planning | coding | security | testing | deployment"
+        string kind "Sub-kind: adr | spec | pr | commit | cve | flake | release"
+        string title "Node title"
+        string content "Detailed context content"
+        string status "active | superseded | resolved"
+        string search_text "BM25 and substring indexed text"
+        string[] file_paths "Workspace-relative file paths"
+        string artifact_ref "Nullable; S3 key for raw SARIF, CI log, or SBOM"
+        float32[] embedding "768d cosine HNSW vector"
+        long timestamp "Nullable; Unix epoch seconds"
+    }
+
+    CONTEXT_EDGE {
+        string namespace FK "Same namespace as endpoints"
+        string relation "SUPERSEDES | RESOLVED_BY | IMPLEMENTS | MODIFIES | VERIFIES | FOUND_IN | DEPLOYED_IN | CAUSED_BY | BLOCKS"
+        string source_id FK "References source CONTEXT_NODE.node_id"
+        string target_id FK "References target CONTEXT_NODE.node_id"
+        string ns_edge_key UK "Unique edge index on SUPERSEDES and RESOLVED_BY"
+    }
+```
+
 ## Memory benchmark (LoCoMo)
 
 `valerie-bench` runs [LoCoMo](https://github.com/snap-research/locomo) (ACL 2024): question
@@ -218,7 +555,7 @@ answering over 10 long two-person conversations, 1,986 questions in 5 categories
   `run.json` and refuses to mix in different ones. `predictions.jsonl` gets one line per
   question; rerunning skips answered questions and retries failed ones.
 
-The `valerie-context` service retrieves with hybrid search: HelixDB `v3.9.0` Tantivy BM25 plus
+The `valerie-context` service retrieves with hybrid search: HelixDB `v3.10.0` Tantivy BM25 plus
 cosine HNSW over local `Qwen3-Embedding-0.6B` INT8 ONNX embeddings (768d via Matryoshka truncation),
 fused by reciprocal rank. The model is pinned to one Hugging Face revision, SHA-256 checked, and
 downloaded (~596 MB) into `valerie-context`'s model cache on first start.
@@ -282,7 +619,7 @@ Ctrl-D ends the session. The CLI's settings (`backend_url`, `model`, `max_turns`
 `backend`, `context`, `runner`, `cli` and `bench` each have a `crates/<crate>/Dockerfile` (built
 from the repo root, all running as nonroot uid `65532` and carrying `LICENSE`/`NOTICE` under
 `/usr/share/licenses/valerie/`).
-- **The `valerie-context` image** runs on `debian:trixie-slim` with embedded HelixDB `v3.9.0` and
+- **The `valerie-context` image** runs on `debian:trixie-slim` with embedded HelixDB `v3.10.0` and
   in-process `Qwen3-Embedding-0.6B` INT8 ONNX. It persists data on RustFS (`valerie-helix` bucket)
   with bounded local NVMe hybrid caches and exposes `/readyz` on `:8789`.
 - **The `valerie-runner` image** runs on `debian:trixie-slim` with `sh`, `git` and pinned Apache-2.0
@@ -368,8 +705,8 @@ arm64 (each with a `.sha256`) to that release. A failed publish can be rerun by 
 
 ## Dependencies worth knowing
 
-- **HelixDB `v3.9.0` embedded (git dependency in `valerie-context` only).** The `embedded` feature
-  is not published to crates.io, so `crates/context` depends on `HelixDB/helix-db` tag `v3.9.0`
+- **HelixDB `v3.10.0` embedded (git dependency in `valerie-context` only).** The `embedded` feature
+  is not published to crates.io, so `crates/context` depends on `HelixDB/helix-db` tag `v3.10.0`
   (and its `HelixDB/slatedb` fork). Upstream `helix-metrics` is replaced via
   `[patch."https://github.com/HelixDB/helix-db.git"]` with a local Apache-2.0 no-op stub
   (`crates/context/helix-metrics-noop`) to keep the workspace strictly Apache-2.0/permissive.

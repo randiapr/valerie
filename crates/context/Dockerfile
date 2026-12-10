@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 #
 # valerie-context: dedicated memory and unified SDLC context service running embedded HelixDB
-# v3.9.0 (memory, local disk, or S3/RustFS with bounded NVMe hybrid caches) + in-process
+# v3.10.0 (memory, local disk, or S3/RustFS with bounded NVMe hybrid caches) + in-process
 # Qwen3-Embedding-0.6B INT8 ONNX. Build from the repo root:
 #
 #   docker build -f crates/context/Dockerfile -t valerie-context .

@@ -35,7 +35,7 @@ enum Command {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum Backend {
-    /// Dedicated `valerie-context` service (embedded HelixDB v3.9.0 + Qwen3-Embedding-0.6B).
+    /// Dedicated `valerie-context` service (embedded HelixDB v3.10.0 + Qwen3-Embedding-0.6B).
     Context,
     /// In-memory word-overlap backend (no external service or embeddings; for quick local checks).
     Keyword,

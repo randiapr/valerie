@@ -123,7 +123,7 @@ pub struct Config {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryBackendKind {
-    /// Dedicated `valerie-context` service (embedded HelixDB v3.9.0 + local Qwen3-Embedding-0.6B).
+    /// Dedicated `valerie-context` service (embedded HelixDB v3.10.0 + local Qwen3-Embedding-0.6B).
     Context,
     /// In-memory word-overlap backend (dev/testing, no embeddings or persistence).
     Keyword,

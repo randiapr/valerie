@@ -7,7 +7,7 @@ name: Publish
 # For a published release `vX.Y.Z` (or pre-release `vX.Y.Z-...`), this workflow:
 #   - builds and pushes the images `valerie-backend` (crates/backend/Dockerfile:
 #     API, gateway, dashboard, rtk), `valerie-context` (crates/context/Dockerfile:
-#     embedded HelixDB v3.9.0 + Qwen3-Embedding-0.6B), `valerie-runner`
+#     embedded HelixDB v3.10.0 + Qwen3-Embedding-0.6B), `valerie-runner`
 #     (crates/runner/Dockerfile: ephemeral compute worker with rtk) and
 #     `valerie-bench` (crates/bench/Dockerfile) to GHCR, multi-arch
 #     (linux/amd64 + linux/arm64), tagged `X.Y.Z`, `X.Y`, from 1.0 on `X`,

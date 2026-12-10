@@ -1,14 +1,17 @@
 // Copyright 2026 Randi Apriansyah
 // SPDX-License-Identifier: Apache-2.0
 
-//! Unified SDLC context graph over embedded HelixDB `v3.9.0`.
+//! Unified SDLC context graph over embedded HelixDB `v3.10.0`.
 //!
 //! Stores typed nodes across planning, coding, security, testing, and deployment with:
-//! - Tenant-partitioned cosine HNSW vector search + Tantivy BM25 search
-//! - HelixDB `v3.9.0` substring index (`IndexSpec::node_substring`) for exact CVEs, symbols,
-//!   commit SHAs, and error codes
-//! - Transactional `SUPERSEDES` and `RESOLVED_BY` status transitions so default agent recall
-//!   returns active, non-stale context while preserving full cross-stage lineage traversal
+//! - Batched lookup-guarded node upserts (`var_as_if`) and idempotent edge writes backed by
+//!   HelixDB `v3.10.0` unique equality edge indexes (`SUPERSEDES`, `RESOLVED_BY`)
+//! - Exact prefiltered traversal-scoped cosine HNSW vector search and Tantivy BM25 text search
+//!   over active and stage-scoped candidate sets
+//! - Substring index (`IndexSpec::node_substring`) with pushed-down status/stage predicates for
+//!   exact CVEs, symbols, commit SHAs, and error codes
+//! - Single-roundtrip cross-stage lineage traversal using row bindings (`out_e`/`in_e` +
+//!   `project_bindings`)
 
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
@@ -26,6 +29,16 @@ use crate::config::ServiceMode;
 use crate::helix::{HelixContextBackend, RRF_K, backend_err};
 
 pub(crate) const LABEL_CONTEXT: &str = "ContextNode";
+pub(crate) const EDGE_SUPERSEDES: &str = "SUPERSEDES";
+pub(crate) const EDGE_RESOLVED_BY: &str = "RESOLVED_BY";
+pub(crate) const PROP_EDGE_KEY: &str = "ns_edge_key";
+
+/// Maximum node upserts per `write_batch` (3 batch entries per node).
+const NODE_UPSERT_BATCH_SIZE: usize = 32;
+/// Maximum edge transitions per `write_batch` (up to 3 batch entries per edge).
+const EDGE_UPSERT_BATCH_SIZE: usize = 32;
+/// Maximum target-ID lookups per `read_batch`.
+const LOOKUP_BATCH_SIZE: usize = 128;
 
 const CONTEXT_PROPS: [&str; 10] = [
     "$id",
@@ -52,6 +65,14 @@ impl ContextGraphStore for HelixContextBackend {
         if nodes.is_empty() {
             return Ok(());
         }
+        for node in &nodes {
+            if node.id.trim().is_empty() {
+                return Err(backend_err("context node id cannot be empty"));
+            }
+            for link in &node.links {
+                normalize_relation(&link.relation)?;
+            }
+        }
 
         let search_texts: Vec<String> = nodes.iter().map(render_search_text).collect();
         let text_refs: Vec<&str> = search_texts.iter().map(String::as_str).collect();
@@ -59,183 +80,309 @@ impl ContextGraphStore for HelixContextBackend {
 
         let mut internal_ids: HashMap<String, u64> = HashMap::with_capacity(nodes.len());
 
-        // 1. Upsert all nodes (preserving existing graph edges on in-place updates).
-        for (node, (search_text, emb)) in nodes.iter().zip(search_texts.into_iter().zip(embeddings))
-        {
-            if node.id.trim().is_empty() {
-                return Err(backend_err("context node id cannot be empty"));
-            }
-            let key = context_key(namespace, &node.id);
-            let existing = self.lookup_context_internal_id(&key).await?;
-            let internal_id = if let Some(eid) = existing {
-                let mut upd = g()
-                    .n(eid)
-                    .set_property("stage", node.stage.as_str())
-                    .set_property("kind", node.kind.as_str())
-                    .set_property("title", node.title.as_str())
-                    .set_property("content", node.content.as_str())
-                    .set_property("status", node.status.as_str())
-                    .set_property("search_text", search_text)
-                    .set_property(
-                        "file_paths",
-                        PropertyValue::StringArray(node.file_paths.clone()),
-                    )
-                    .set_property("embedding", PropertyValue::F32Array(emb));
-                if let Some(artifact) = &node.artifact_ref {
-                    upd = upd.set_property("artifact_ref", artifact.as_str());
-                }
-                if let Some(ts) = node.timestamp {
-                    upd = upd.set_property("timestamp", ts);
-                }
-                let req = QueryRequest::write(
-                    write_batch()
-                        .var_as("updated", upd.count())
-                        .returning(["updated"]),
-                );
-                self.exec(req).await?;
-                eid
-            } else {
-                let mut props: Vec<(&str, PropertyInput)> = vec![
+        // 1. Batched lookup-guarded node upserts (preserving existing edges on updates).
+        for (chunk_idx, node_chunk) in nodes.chunks(NODE_UPSERT_BATCH_SIZE).enumerate() {
+            let offset = chunk_idx * NODE_UPSERT_BATCH_SIZE;
+            let mut batch = write_batch();
+            let mut return_names = Vec::with_capacity(node_chunk.len() * 2);
+
+            for (i, node) in node_chunk.iter().enumerate() {
+                let search_text = &search_texts[offset + i];
+                let emb = &embeddings[offset + i];
+                let key = context_key(namespace, &node.id);
+                let found_var = format!("f{i}");
+                let created_var = format!("c{i}");
+                let updated_var = format!("u{i}");
+
+                let mut create_props: Vec<(&str, PropertyInput)> = vec![
                     ("namespace", PropertyInput::from(namespace)),
                     ("node_id", PropertyInput::from(node.id.as_str())),
-                    ("ns_node_id", PropertyInput::from(key)),
+                    ("ns_node_id", PropertyInput::from(key.as_str())),
                     ("stage", PropertyInput::from(node.stage.as_str())),
                     ("kind", PropertyInput::from(node.kind.as_str())),
                     ("title", PropertyInput::from(node.title.as_str())),
                     ("content", PropertyInput::from(node.content.as_str())),
                     ("status", PropertyInput::from(node.status.as_str())),
-                    ("search_text", PropertyInput::from(search_text)),
+                    ("search_text", PropertyInput::from(search_text.as_str())),
                     (
                         "file_paths",
                         PropertyInput::from(PropertyValue::StringArray(node.file_paths.clone())),
                     ),
                     (
                         "embedding",
-                        PropertyInput::from(PropertyValue::F32Array(emb)),
+                        PropertyInput::from(PropertyValue::F32Array(emb.clone())),
                     ),
                 ];
                 if let Some(artifact) = &node.artifact_ref {
-                    props.push(("artifact_ref", PropertyInput::from(artifact.as_str())));
+                    create_props.push(("artifact_ref", PropertyInput::from(artifact.as_str())));
                 }
                 if let Some(ts) = node.timestamp {
-                    props.push(("timestamp", PropertyInput::from(ts)));
+                    create_props.push(("timestamp", PropertyInput::from(ts)));
                 }
-                let req = QueryRequest::write(
-                    write_batch()
-                        .var_as(
-                            "created",
-                            g().add_n(LABEL_CONTEXT, props).value_map(Some(vec!["$id"])),
-                        )
-                        .returning(["created"]),
-                );
-                let resp = self.exec(req).await?;
-                extract_internal_id(&resp["created"]).ok_or_else(|| {
-                    backend_err(format!("missing internal id after creating `{}`", node.id))
-                })?
-            };
-            internal_ids.insert(node.id.clone(), internal_id);
+
+                let mut upd = g()
+                    .n(NodeRef::var(found_var.as_str()))
+                    .set_property("stage", node.stage.as_str())
+                    .set_property("kind", node.kind.as_str())
+                    .set_property("title", node.title.as_str())
+                    .set_property("content", node.content.as_str())
+                    .set_property("status", node.status.as_str())
+                    .set_property("search_text", search_text.as_str())
+                    .set_property(
+                        "file_paths",
+                        PropertyValue::StringArray(node.file_paths.clone()),
+                    )
+                    .set_property("embedding", PropertyValue::F32Array(emb.clone()));
+                if let Some(artifact) = &node.artifact_ref {
+                    upd = upd.set_property("artifact_ref", artifact.as_str());
+                }
+                if let Some(ts) = node.timestamp {
+                    upd = upd.set_property("timestamp", ts);
+                }
+
+                batch = batch
+                    .var_as(
+                        &found_var,
+                        g().n_with_label_where(
+                            LABEL_CONTEXT,
+                            SourcePredicate::eq("ns_node_id", key.as_str()),
+                        ),
+                    )
+                    .var_as_if(
+                        &created_var,
+                        BatchCondition::VarEmpty(found_var.clone()),
+                        g().add_n(LABEL_CONTEXT, create_props)
+                            .value_map(Some(vec!["$id"])),
+                    )
+                    .var_as_if(
+                        &updated_var,
+                        BatchCondition::VarNotEmpty(found_var),
+                        upd.value_map(Some(vec!["$id"])),
+                    );
+                return_names.push(created_var);
+                return_names.push(updated_var);
+            }
+
+            let resp = self
+                .exec(QueryRequest::write(batch.returning(return_names)))
+                .await?;
+            for (i, node) in node_chunk.iter().enumerate() {
+                let created_var = format!("c{i}");
+                let updated_var = format!("u{i}");
+                let internal_id = extract_internal_id(&resp[&created_var])
+                    .or_else(|| extract_internal_id(&resp[&updated_var]))
+                    .ok_or_else(|| {
+                        backend_err(format!("missing internal id after upserting `{}`", node.id))
+                    })?;
+                internal_ids.insert(node.id.clone(), internal_id);
+            }
         }
 
-        // 2. Apply superseding, resolving, and typed provenance edges.
+        // 2. Batch-resolve any external target node IDs referenced by edges.
+        let mut missing_targets: Vec<String> = Vec::new();
+        let mut missing_seen: HashSet<&str> = HashSet::new();
+        for node in &nodes {
+            for target_id in node
+                .supersedes
+                .iter()
+                .chain(node.resolves.iter())
+                .map(String::as_str)
+                .chain(node.links.iter().map(|l| l.target_id.as_str()))
+            {
+                if !internal_ids.contains_key(target_id) && missing_seen.insert(target_id) {
+                    missing_targets.push(target_id.to_owned());
+                }
+            }
+        }
+        if !missing_targets.is_empty() {
+            let resolved = self
+                .lookup_context_internal_ids(namespace, &missing_targets)
+                .await?;
+            internal_ids.extend(resolved);
+        }
+
+        // 3. Collect deduplicated edge and status transition operations.
+        let mut edge_ops: Vec<EdgeOp> = Vec::new();
+        let mut seen_edges: HashSet<(String, u64, u64)> = HashSet::new();
         for node in &nodes {
             let from_id = internal_ids[&node.id];
 
             for old_id in &node.supersedes {
-                let Some(target_internal) = self
-                    .resolve_internal_id(namespace, old_id, &internal_ids)
-                    .await?
-                else {
+                let Some(&target_internal) = internal_ids.get(old_id) else {
                     continue;
                 };
-                let req = QueryRequest::write(
-                    write_batch()
-                        .var_as(
-                            "mark",
-                            g().n(target_internal)
-                                .set_property("status", NodeStatus::Superseded.as_str())
-                                .count(),
-                        )
-                        .var_as(
-                            "edge",
-                            g().n(from_id)
-                                .add_e(
-                                    "SUPERSEDES",
-                                    target_internal,
-                                    vec![
-                                        ("namespace", PropertyInput::from(namespace)),
-                                        ("source_id", PropertyInput::from(node.id.as_str())),
-                                        ("target_id", PropertyInput::from(old_id.as_str())),
-                                    ],
-                                )
-                                .count(),
-                        )
-                        .returning(["mark", "edge"]),
-                );
-                self.exec(req).await?;
+                if seen_edges.insert((EDGE_SUPERSEDES.to_owned(), from_id, target_internal)) {
+                    edge_ops.push(EdgeOp::Supersedes {
+                        from_internal: from_id,
+                        target_internal,
+                        source_id: node.id.clone(),
+                        target_id: old_id.clone(),
+                    });
+                }
             }
 
             for resolved_id in &node.resolves {
-                let Some(target_internal) = self
-                    .resolve_internal_id(namespace, resolved_id, &internal_ids)
-                    .await?
-                else {
+                let Some(&target_internal) = internal_ids.get(resolved_id) else {
                     continue;
                 };
-                let req = QueryRequest::write(
-                    write_batch()
-                        .var_as(
-                            "mark",
-                            g().n(target_internal)
-                                .set_property("status", NodeStatus::Resolved.as_str())
-                                .count(),
-                        )
-                        .var_as(
-                            "edge",
-                            g().n(target_internal)
-                                .add_e(
-                                    "RESOLVED_BY",
-                                    from_id,
-                                    vec![
-                                        ("namespace", PropertyInput::from(namespace)),
-                                        ("source_id", PropertyInput::from(resolved_id.as_str())),
-                                        ("target_id", PropertyInput::from(node.id.as_str())),
-                                    ],
-                                )
-                                .count(),
-                        )
-                        .returning(["mark", "edge"]),
-                );
-                self.exec(req).await?;
+                if seen_edges.insert((EDGE_RESOLVED_BY.to_owned(), target_internal, from_id)) {
+                    edge_ops.push(EdgeOp::Resolves {
+                        from_internal: from_id,
+                        target_internal,
+                        resolved_id: resolved_id.clone(),
+                        resolver_id: node.id.clone(),
+                    });
+                }
             }
 
             for link in &node.links {
                 let rel = normalize_relation(&link.relation)?;
-                let Some(target_internal) = self
-                    .resolve_internal_id(namespace, &link.target_id, &internal_ids)
-                    .await?
-                else {
+                let Some(&target_internal) = internal_ids.get(&link.target_id) else {
                     continue;
                 };
-                let req = QueryRequest::write(
-                    write_batch()
-                        .var_as(
-                            "edge",
-                            g().n(from_id)
-                                .add_e(
-                                    rel,
-                                    target_internal,
-                                    vec![
-                                        ("namespace", PropertyInput::from(namespace)),
-                                        ("source_id", PropertyInput::from(node.id.as_str())),
-                                        ("target_id", PropertyInput::from(link.target_id.as_str())),
-                                    ],
-                                )
-                                .count(),
-                        )
-                        .returning(["edge"]),
-                );
-                self.exec(req).await?;
+                if seen_edges.insert((rel.clone(), from_id, target_internal)) {
+                    edge_ops.push(EdgeOp::Custom {
+                        rel,
+                        from_internal: from_id,
+                        target_internal,
+                        source_id: node.id.clone(),
+                        target_id: link.target_id.clone(),
+                    });
+                }
             }
+        }
+
+        // 4. Execute edge writes and status updates in batched, idempotent write transactions.
+        for op_chunk in edge_ops.chunks(EDGE_UPSERT_BATCH_SIZE) {
+            let mut batch = write_batch();
+            let mut return_names = Vec::with_capacity(op_chunk.len());
+
+            for (j, op) in op_chunk.iter().enumerate() {
+                let existing_var = format!("x{j}");
+                let edge_var = format!("e{j}");
+                match op {
+                    EdgeOp::Supersedes {
+                        from_internal,
+                        target_internal,
+                        source_id,
+                        target_id,
+                    } => {
+                        let mark_var = format!("m{j}");
+                        let ekey = edge_key(namespace, source_id, target_id);
+                        batch = batch
+                            .var_as(
+                                &mark_var,
+                                g().n(*target_internal)
+                                    .set_property("status", NodeStatus::Superseded.as_str())
+                                    .count(),
+                            )
+                            .var_as(
+                                &existing_var,
+                                g().e_with_label_where(
+                                    EDGE_SUPERSEDES,
+                                    SourcePredicate::eq(PROP_EDGE_KEY, ekey.as_str()),
+                                ),
+                            )
+                            .var_as_if(
+                                &edge_var,
+                                BatchCondition::VarEmpty(existing_var),
+                                g().n(*from_internal)
+                                    .add_e(
+                                        EDGE_SUPERSEDES,
+                                        *target_internal,
+                                        vec![
+                                            ("namespace", PropertyInput::from(namespace)),
+                                            ("source_id", PropertyInput::from(source_id.as_str())),
+                                            ("target_id", PropertyInput::from(target_id.as_str())),
+                                            (PROP_EDGE_KEY, PropertyInput::from(ekey.as_str())),
+                                        ],
+                                    )
+                                    .count(),
+                            );
+                        return_names.push(mark_var);
+                    }
+                    EdgeOp::Resolves {
+                        from_internal,
+                        target_internal,
+                        resolved_id,
+                        resolver_id,
+                    } => {
+                        let mark_var = format!("m{j}");
+                        let ekey = edge_key(namespace, resolved_id, resolver_id);
+                        batch = batch
+                            .var_as(
+                                &mark_var,
+                                g().n(*target_internal)
+                                    .set_property("status", NodeStatus::Resolved.as_str())
+                                    .count(),
+                            )
+                            .var_as(
+                                &existing_var,
+                                g().e_with_label_where(
+                                    EDGE_RESOLVED_BY,
+                                    SourcePredicate::eq(PROP_EDGE_KEY, ekey.as_str()),
+                                ),
+                            )
+                            .var_as_if(
+                                &edge_var,
+                                BatchCondition::VarEmpty(existing_var),
+                                g().n(*target_internal)
+                                    .add_e(
+                                        EDGE_RESOLVED_BY,
+                                        *from_internal,
+                                        vec![
+                                            ("namespace", PropertyInput::from(namespace)),
+                                            (
+                                                "source_id",
+                                                PropertyInput::from(resolved_id.as_str()),
+                                            ),
+                                            (
+                                                "target_id",
+                                                PropertyInput::from(resolver_id.as_str()),
+                                            ),
+                                            (PROP_EDGE_KEY, PropertyInput::from(ekey.as_str())),
+                                        ],
+                                    )
+                                    .count(),
+                            );
+                        return_names.push(mark_var);
+                    }
+                    EdgeOp::Custom {
+                        rel,
+                        from_internal,
+                        target_internal,
+                        source_id,
+                        target_id,
+                    } => {
+                        batch = batch
+                            .var_as(
+                                &existing_var,
+                                g().n(*from_internal)
+                                    .out_e(Some(rel.as_str()))
+                                    .where_(Predicate::eq("target_id", target_id.as_str())),
+                            )
+                            .var_as_if(
+                                &edge_var,
+                                BatchCondition::VarEmpty(existing_var),
+                                g().n(*from_internal)
+                                    .add_e(
+                                        rel.as_str(),
+                                        *target_internal,
+                                        vec![
+                                            ("namespace", PropertyInput::from(namespace)),
+                                            ("source_id", PropertyInput::from(source_id.as_str())),
+                                            ("target_id", PropertyInput::from(target_id.as_str())),
+                                        ],
+                                    )
+                                    .count(),
+                            );
+                        return_names.push(edge_var);
+                    }
+                }
+            }
+
+            self.exec(QueryRequest::write(batch.returning(return_names)))
+                .await?;
         }
 
         Ok(())
@@ -259,21 +406,38 @@ impl ContextGraphStore for HelixContextBackend {
             return Ok(ContextRecallResponse::default());
         }
 
-        let fetch_k = (k * 4).max(20);
+        let scope_pred = context_scope_predicate(&request.stages, request.include_historical);
+        // Over-fetch when post-filtering by file_paths or cross-checking substring against
+        // semantic/lexical hits; otherwise status and stage are prefiltered exactly inside HelixDB.
+        let fetch_k =
+            if !request.file_paths.is_empty() || (substring.is_some() && !query.is_empty()) {
+                (k * 4).max(20)
+            } else if request.mode == RecallMode::Hybrid && !query.is_empty() {
+                (k * 3).max(10)
+            } else {
+                k
+            };
+
         let mut lists: Vec<Vec<ContextHit>> = Vec::new();
 
         if !query.is_empty() {
             match request.mode {
                 RecallMode::Semantic => {
-                    lists.push(self.context_vector_hits(namespace, query, fetch_k).await?);
+                    lists.push(
+                        self.context_vector_hits(namespace, query, fetch_k, scope_pred.clone())
+                            .await?,
+                    );
                 }
                 RecallMode::Lexical => {
-                    lists.push(self.context_text_hits(namespace, query, fetch_k).await?);
+                    lists.push(
+                        self.context_text_hits(namespace, query, fetch_k, scope_pred.clone())
+                            .await?,
+                    );
                 }
                 RecallMode::Hybrid => {
                     let (sem, lex) = tokio::try_join!(
-                        self.context_vector_hits(namespace, query, fetch_k),
-                        self.context_text_hits(namespace, query, fetch_k),
+                        self.context_vector_hits(namespace, query, fetch_k, scope_pred.clone()),
+                        self.context_text_hits(namespace, query, fetch_k, scope_pred.clone()),
                     )?;
                     lists.push(sem);
                     lists.push(lex);
@@ -282,7 +446,10 @@ impl ContextGraphStore for HelixContextBackend {
         }
 
         if let Some(sub) = substring {
-            lists.push(self.context_substring_hits(namespace, sub, fetch_k).await?);
+            lists.push(
+                self.context_substring_hits(namespace, sub, fetch_k, scope_pred)
+                    .await?,
+            );
         }
 
         let stages: HashSet<SdlcStage> = request.stages.iter().copied().collect();
@@ -311,6 +478,8 @@ impl ContextGraphStore for HelixContextBackend {
     async fn lineage(&self, namespace: &str, node_id: &str) -> Result<Option<LineageResponse>> {
         validate_namespace(namespace)?;
         let key = context_key(namespace, node_id);
+        let projections = lineage_edge_projections();
+
         let req = QueryRequest::read(
             read_batch()
                 .var_as(
@@ -328,7 +497,9 @@ impl ContextGraphStore for HelixContextBackend {
                         SourcePredicate::eq("ns_node_id", key.as_str()),
                     )
                     .out_e(None::<&str>)
-                    .value_map(Some(vec!["$label", "target_id"])),
+                    .bind("e")
+                    .out_n()
+                    .project_bindings(projections.clone()),
                 )
                 .var_as(
                     "in_edges",
@@ -337,7 +508,9 @@ impl ContextGraphStore for HelixContextBackend {
                         SourcePredicate::eq("ns_node_id", key.as_str()),
                     )
                     .in_e(None::<&str>)
-                    .value_map(Some(vec!["$label", "source_id"])),
+                    .bind("e")
+                    .in_n()
+                    .project_bindings(projections),
                 )
                 .returning(["node", "out_edges", "in_edges"]),
         );
@@ -346,41 +519,8 @@ impl ContextGraphStore for HelixContextBackend {
             return Ok(None);
         };
 
-        let mut outgoing = Vec::new();
-        if let Some(edges) = resp["out_edges"].as_array() {
-            for edge in edges {
-                let Some(rel) = edge.get("$label").and_then(Value::as_str) else {
-                    continue;
-                };
-                let Some(target_id) = edge.get("target_id").and_then(Value::as_str) else {
-                    continue;
-                };
-                if let Some(target) = self.fetch_context_node(namespace, target_id).await? {
-                    outgoing.push(LineageEdge {
-                        relation: rel.to_owned(),
-                        node: target,
-                    });
-                }
-            }
-        }
-
-        let mut incoming = Vec::new();
-        if let Some(edges) = resp["in_edges"].as_array() {
-            for edge in edges {
-                let Some(rel) = edge.get("$label").and_then(Value::as_str) else {
-                    continue;
-                };
-                let Some(source_id) = edge.get("source_id").and_then(Value::as_str) else {
-                    continue;
-                };
-                if let Some(source) = self.fetch_context_node(namespace, source_id).await? {
-                    incoming.push(LineageEdge {
-                        relation: rel.to_owned(),
-                        node: source,
-                    });
-                }
-            }
-        }
+        let outgoing = parse_lineage_edges(&resp["out_edges"]);
+        let incoming = parse_lineage_edges(&resp["in_edges"]);
 
         Ok(Some(LineageResponse {
             node,
@@ -390,54 +530,58 @@ impl ContextGraphStore for HelixContextBackend {
     }
 }
 
+enum EdgeOp {
+    Supersedes {
+        from_internal: u64,
+        target_internal: u64,
+        source_id: String,
+        target_id: String,
+    },
+    Resolves {
+        from_internal: u64,
+        target_internal: u64,
+        resolved_id: String,
+        resolver_id: String,
+    },
+    Custom {
+        rel: String,
+        from_internal: u64,
+        target_internal: u64,
+        source_id: String,
+        target_id: String,
+    },
+}
+
 impl HelixContextBackend {
-    async fn lookup_context_internal_id(&self, ns_node_id: &str) -> Result<Option<u64>> {
-        let req = QueryRequest::read(
-            read_batch()
-                .var_as(
-                    "found",
-                    g().n_with_label_where(
-                        LABEL_CONTEXT,
-                        SourcePredicate::eq("ns_node_id", ns_node_id),
-                    )
-                    .value_map(Some(vec!["$id"])),
-                )
-                .returning(["found"]),
-        );
-        let resp = self.exec(req).await?;
-        Ok(extract_internal_id(&resp["found"]))
-    }
-
-    async fn resolve_internal_id(
+    async fn lookup_context_internal_ids(
         &self,
         namespace: &str,
-        node_id: &str,
-        batch_ids: &HashMap<String, u64>,
-    ) -> Result<Option<u64>> {
-        if let Some(&id) = batch_ids.get(node_id) {
-            return Ok(Some(id));
-        }
-        self.lookup_context_internal_id(&context_key(namespace, node_id))
-            .await
-    }
-
-    async fn fetch_context_node(
-        &self,
-        namespace: &str,
-        node_id: &str,
-    ) -> Result<Option<ContextHit>> {
-        let key = context_key(namespace, node_id);
-        let req = QueryRequest::read(
-            read_batch()
-                .var_as(
-                    "node",
+        node_ids: &[String],
+    ) -> Result<HashMap<String, u64>> {
+        let mut found = HashMap::new();
+        for chunk in node_ids.chunks(LOOKUP_BATCH_SIZE) {
+            let mut batch = read_batch();
+            let mut names = Vec::with_capacity(chunk.len());
+            for (idx, node_id) in chunk.iter().enumerate() {
+                let var = format!("t{idx}");
+                let key = context_key(namespace, node_id);
+                batch = batch.var_as(
+                    &var,
                     g().n_with_label_where(LABEL_CONTEXT, SourcePredicate::eq("ns_node_id", key))
-                        .value_map(Some(CONTEXT_PROPS.to_vec())),
-                )
-                .returning(["node"]),
-        );
-        let resp = self.exec(req).await?;
-        Ok(parse_context_hits(&resp["node"], None).into_iter().next())
+                        .value_map(Some(vec!["$id"])),
+                );
+                names.push(var);
+            }
+            let resp = self
+                .exec(QueryRequest::read(batch.returning(names.clone())))
+                .await?;
+            for (var, node_id) in names.iter().zip(chunk.iter()) {
+                if let Some(id) = extract_internal_id(&resp[var]) {
+                    found.insert(node_id.clone(), id);
+                }
+            }
+        }
+        Ok(found)
     }
 
     async fn context_vector_hits(
@@ -445,25 +589,23 @@ impl HelixContextBackend {
         namespace: &str,
         query: &str,
         k: usize,
+        scope_pred: Option<Predicate>,
     ) -> Result<Vec<ContextHit>> {
         let vec = self.embedder().embed_query(query, None).await?;
         let mut props = CONTEXT_PROPS.to_vec();
         props.push("$distance");
-        let req = QueryRequest::read(
-            read_batch()
-                .var_as(
-                    "hits",
-                    g().vector_search_nodes(
-                        LABEL_CONTEXT,
-                        "embedding",
-                        vec,
-                        k,
-                        Some(PropertyValue::String(namespace.to_owned())),
-                    )
-                    .value_map(Some(props)),
-                )
-                .returning(["hits"]),
-        );
+        let tenant = Some(PropertyValue::String(namespace.to_owned()));
+        let traversal = match scope_pred {
+            Some(pred) => g()
+                .n_with_label_where(LABEL_CONTEXT, SourcePredicate::eq("namespace", namespace))
+                .where_(pred)
+                .vector_search(LABEL_CONTEXT, "embedding", vec, k, tenant)
+                .value_map(Some(props)),
+            None => g()
+                .vector_search_nodes(LABEL_CONTEXT, "embedding", vec, k, tenant)
+                .value_map(Some(props)),
+        };
+        let req = QueryRequest::read(read_batch().var_as("hits", traversal).returning(["hits"]));
         let resp = self.exec(req).await?;
         Ok(parse_context_hits(&resp["hits"], Some(ScoreKind::Distance)))
     }
@@ -473,24 +615,22 @@ impl HelixContextBackend {
         namespace: &str,
         query: &str,
         k: usize,
+        scope_pred: Option<Predicate>,
     ) -> Result<Vec<ContextHit>> {
         let mut props = CONTEXT_PROPS.to_vec();
         props.push("$score");
-        let req = QueryRequest::read(
-            read_batch()
-                .var_as(
-                    "hits",
-                    g().text_search_nodes(
-                        LABEL_CONTEXT,
-                        "search_text",
-                        query,
-                        k,
-                        Some(PropertyValue::String(namespace.to_owned())),
-                    )
-                    .value_map(Some(props)),
-                )
-                .returning(["hits"]),
-        );
+        let tenant = Some(PropertyValue::String(namespace.to_owned()));
+        let traversal = match scope_pred {
+            Some(pred) => g()
+                .n_with_label_where(LABEL_CONTEXT, SourcePredicate::eq("namespace", namespace))
+                .where_(pred)
+                .text_search(LABEL_CONTEXT, "search_text", query, k, tenant)
+                .value_map(Some(props)),
+            None => g()
+                .text_search_nodes(LABEL_CONTEXT, "search_text", query, k, tenant)
+                .value_map(Some(props)),
+        };
+        let req = QueryRequest::read(read_batch().var_as("hits", traversal).returning(["hits"]));
         let resp = self.exec(req).await?;
         Ok(parse_context_hits(&resp["hits"], Some(ScoreKind::Bm25)))
     }
@@ -500,7 +640,14 @@ impl HelixContextBackend {
         namespace: &str,
         substring: &str,
         k: usize,
+        scope_pred: Option<Predicate>,
     ) -> Result<Vec<ContextHit>> {
+        let predicate = match scope_pred {
+            Some(scope) => {
+                Predicate::and(vec![Predicate::contains("search_text", substring), scope])
+            }
+            None => Predicate::contains("search_text", substring),
+        };
         let req = QueryRequest::read(
             read_batch()
                 .var_as(
@@ -509,7 +656,7 @@ impl HelixContextBackend {
                         LABEL_CONTEXT,
                         SourcePredicate::eq("namespace", namespace),
                     )
-                    .where_(Predicate::contains("search_text", substring))
+                    .where_(predicate)
                     .limit(k)
                     .value_map(Some(CONTEXT_PROPS.to_vec())),
                 )
@@ -528,6 +675,41 @@ enum ScoreKind {
 
 fn context_key(namespace: &str, node_id: &str) -> String {
     format!("{namespace}\0{node_id}")
+}
+
+fn edge_key(namespace: &str, source_id: &str, target_id: &str) -> String {
+    format!("{namespace}\0{source_id}\0{target_id}")
+}
+
+fn context_scope_predicate(stages: &[SdlcStage], include_historical: bool) -> Option<Predicate> {
+    let mut preds = Vec::new();
+    if !include_historical {
+        preds.push(Predicate::eq("status", NodeStatus::Active.as_str()));
+    }
+    match stages {
+        [] => {}
+        [single] => preds.push(Predicate::eq("stage", single.as_str())),
+        many => preds.push(Predicate::is_in(
+            "stage",
+            many.iter()
+                .map(|s| s.as_str().to_owned())
+                .collect::<Vec<_>>(),
+        )),
+    }
+    match preds.len() {
+        0 => None,
+        1 => preds.pop(),
+        _ => Some(Predicate::and(preds)),
+    }
+}
+
+fn lineage_edge_projections() -> Vec<BindingProjection> {
+    let mut projections = Vec::with_capacity(CONTEXT_PROPS.len() + 1);
+    projections.push(BindingProjection::binding("e", "$label", "$relation"));
+    for prop in CONTEXT_PROPS {
+        projections.push(BindingProjection::current(prop, prop));
+    }
+    projections
 }
 
 fn render_search_text(node: &ContextNodeInput) -> String {
@@ -566,58 +748,71 @@ fn extract_internal_id(val: &Value) -> Option<u64> {
         .or_else(|| id.as_str().and_then(|s| s.parse::<u64>().ok()))
 }
 
+fn parse_context_hit_row(row: &Value, score_kind: Option<ScoreKind>) -> Option<ContextHit> {
+    let id = row.get("node_id")?.as_str()?.to_owned();
+    let stage = SdlcStage::from_str(row.get("stage")?.as_str()?).ok()?;
+    let kind = row.get("kind")?.as_str()?.to_owned();
+    let title = row.get("title")?.as_str()?.to_owned();
+    let content = row.get("content")?.as_str()?.to_owned();
+    let status = row
+        .get("status")
+        .and_then(Value::as_str)
+        .and_then(|s| NodeStatus::from_str(s).ok())
+        .unwrap_or(NodeStatus::Active);
+    let file_paths = row
+        .get("file_paths")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let artifact_ref = row
+        .get("artifact_ref")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let timestamp = row.get("timestamp").and_then(Value::as_i64);
+    let score = match score_kind {
+        Some(ScoreKind::Distance) => row
+            .get("$distance")
+            .and_then(Value::as_f64)
+            .map(|d| (1.0 - d) as f32),
+        Some(ScoreKind::Bm25) => row.get("$score").and_then(Value::as_f64).map(|s| s as f32),
+        None => None,
+    };
+    Some(ContextHit {
+        id,
+        stage,
+        kind,
+        title,
+        content,
+        status,
+        score,
+        timestamp,
+        file_paths,
+        artifact_ref,
+    })
+}
+
 fn parse_context_hits(val: &Value, score_kind: Option<ScoreKind>) -> Vec<ContextHit> {
     let Some(rows) = val.as_array() else {
         return Vec::new();
     };
     rows.iter()
+        .filter_map(|row| parse_context_hit_row(row, score_kind))
+        .collect()
+}
+
+fn parse_lineage_edges(val: &Value) -> Vec<LineageEdge> {
+    let Some(rows) = val.as_array() else {
+        return Vec::new();
+    };
+    rows.iter()
         .filter_map(|row| {
-            let id = row.get("node_id")?.as_str()?.to_owned();
-            let stage = SdlcStage::from_str(row.get("stage")?.as_str()?).ok()?;
-            let kind = row.get("kind")?.as_str()?.to_owned();
-            let title = row.get("title")?.as_str()?.to_owned();
-            let content = row.get("content")?.as_str()?.to_owned();
-            let status = row
-                .get("status")
-                .and_then(Value::as_str)
-                .and_then(|s| NodeStatus::from_str(s).ok())
-                .unwrap_or(NodeStatus::Active);
-            let file_paths = row
-                .get("file_paths")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let artifact_ref = row
-                .get("artifact_ref")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-            let timestamp = row.get("timestamp").and_then(Value::as_i64);
-            let score = match score_kind {
-                Some(ScoreKind::Distance) => row
-                    .get("$distance")
-                    .and_then(Value::as_f64)
-                    .map(|d| (1.0 - d) as f32),
-                Some(ScoreKind::Bm25) => {
-                    row.get("$score").and_then(Value::as_f64).map(|s| s as f32)
-                }
-                None => None,
-            };
-            Some(ContextHit {
-                id,
-                stage,
-                kind,
-                title,
-                content,
-                status,
-                score,
-                timestamp,
-                file_paths,
-                artifact_ref,
-            })
+            let relation = row.get("$relation")?.as_str()?.to_owned();
+            let node = parse_context_hit_row(row, None)?;
+            Some(LineageEdge { relation, node })
         })
         .collect()
 }
@@ -712,81 +907,75 @@ mod tests {
 
         let ns = "p-valerie";
 
-        // Planning: ADR-1 -> superseded by ADR-2.
-        backend
-            .upsert_nodes(
-                ns,
-                vec![
-                    ContextNodeInput {
-                        id: "plan/adr-1".into(),
-                        stage: SdlcStage::Planning,
-                        kind: "adr".into(),
-                        title: "Use local SQLite auth.db".into(),
-                        content: "Store user accounts in local auth.db sqlite file".into(),
-                        status: NodeStatus::Active,
-                        file_paths: vec!["crates/backend/src/auth/mod.rs".into()],
-                        artifact_ref: None,
-                        timestamp: Some(100),
-                        supersedes: vec![],
-                        resolves: vec![],
-                        links: vec![],
-                    },
-                    ContextNodeInput {
-                        id: "plan/adr-2".into(),
-                        stage: SdlcStage::Planning,
-                        kind: "adr".into(),
-                        title: "Move auth store to RustFS object storage".into(),
-                        content:
-                            "Store accounts under <warehouse>/auth/ on RustFS instead of SQLite"
-                                .into(),
-                        status: NodeStatus::Active,
-                        file_paths: vec!["crates/backend/src/auth/mod.rs".into()],
-                        artifact_ref: None,
-                        timestamp: Some(200),
-                        supersedes: vec!["plan/adr-1".into()],
-                        resolves: vec![],
-                        links: vec![],
-                    },
-                    ContextNodeInput {
-                        id: "sec/cve-2026-9999".into(),
-                        stage: SdlcStage::Security,
-                        kind: "finding".into(),
-                        title: "CVE-2026-9999 token comparison timing leak".into(),
-                        content:
-                            "Use constant-time comparison for bearer tokens in auth middleware"
-                                .into(),
-                        status: NodeStatus::Active,
-                        file_paths: vec!["crates/backend/src/api/auth.rs".into()],
-                        artifact_ref: Some("sarif/run-1.json".into()),
-                        timestamp: Some(300),
-                        supersedes: vec![],
-                        resolves: vec![],
-                        links: vec![ContextLinkInput {
-                            relation: "BLOCKS".into(),
-                            target_id: "plan/adr-2".into(),
-                        }],
-                    },
-                    ContextNodeInput {
-                        id: "code/commit-abc".into(),
-                        stage: SdlcStage::Coding,
-                        kind: "commit".into(),
-                        title: "Switch bearer token check to subtle::ConstantTimeEq".into(),
-                        content: "Fixes CVE-2026-9999 timing leak in bearer auth middleware".into(),
-                        status: NodeStatus::Active,
-                        file_paths: vec!["crates/backend/src/api/auth.rs".into()],
-                        artifact_ref: None,
-                        timestamp: Some(400),
-                        supersedes: vec![],
-                        resolves: vec!["sec/cve-2026-9999".into()],
-                        links: vec![ContextLinkInput {
-                            relation: "IMPLEMENTS".into(),
-                            target_id: "plan/adr-2".into(),
-                        }],
-                    },
-                ],
-            )
-            .await
-            .unwrap();
+        let batch = vec![
+            ContextNodeInput {
+                id: "plan/adr-1".into(),
+                stage: SdlcStage::Planning,
+                kind: "adr".into(),
+                title: "Use local SQLite auth.db".into(),
+                content: "Store user accounts in local auth.db sqlite file".into(),
+                status: NodeStatus::Active,
+                file_paths: vec!["crates/backend/src/auth/mod.rs".into()],
+                artifact_ref: None,
+                timestamp: Some(100),
+                supersedes: vec![],
+                resolves: vec![],
+                links: vec![],
+            },
+            ContextNodeInput {
+                id: "plan/adr-2".into(),
+                stage: SdlcStage::Planning,
+                kind: "adr".into(),
+                title: "Move auth store to RustFS object storage".into(),
+                content: "Store accounts under <warehouse>/auth/ on RustFS instead of SQLite"
+                    .into(),
+                status: NodeStatus::Active,
+                file_paths: vec!["crates/backend/src/auth/mod.rs".into()],
+                artifact_ref: None,
+                timestamp: Some(200),
+                supersedes: vec!["plan/adr-1".into()],
+                resolves: vec![],
+                links: vec![],
+            },
+            ContextNodeInput {
+                id: "sec/cve-2026-9999".into(),
+                stage: SdlcStage::Security,
+                kind: "finding".into(),
+                title: "CVE-2026-9999 token comparison timing leak".into(),
+                content: "Use constant-time comparison for bearer tokens in auth middleware".into(),
+                status: NodeStatus::Active,
+                file_paths: vec!["crates/backend/src/api/auth.rs".into()],
+                artifact_ref: Some("sarif/run-1.json".into()),
+                timestamp: Some(300),
+                supersedes: vec![],
+                resolves: vec![],
+                links: vec![ContextLinkInput {
+                    relation: "BLOCKS".into(),
+                    target_id: "plan/adr-2".into(),
+                }],
+            },
+            ContextNodeInput {
+                id: "code/commit-abc".into(),
+                stage: SdlcStage::Coding,
+                kind: "commit".into(),
+                title: "Switch bearer token check to subtle::ConstantTimeEq".into(),
+                content: "Fixes CVE-2026-9999 timing leak in bearer auth middleware".into(),
+                status: NodeStatus::Active,
+                file_paths: vec!["crates/backend/src/api/auth.rs".into()],
+                artifact_ref: None,
+                timestamp: Some(400),
+                supersedes: vec![],
+                resolves: vec!["sec/cve-2026-9999".into()],
+                links: vec![ContextLinkInput {
+                    relation: "IMPLEMENTS".into(),
+                    target_id: "plan/adr-2".into(),
+                }],
+            },
+        ];
+
+        // Upsert twice to verify batched upserts and unique edge indexes prevent duplicate edges.
+        backend.upsert_nodes(ns, batch.clone()).await.unwrap();
+        backend.upsert_nodes(ns, batch).await.unwrap();
 
         // Active recall over planning returns ADR-2 and excludes superseded ADR-1.
         let active_plans = backend
@@ -827,19 +1016,18 @@ mod tests {
         assert!(cve_ids.contains("sec/cve-2026-9999"));
         assert!(cve_ids.contains("code/commit-abc"));
 
-        // Lineage on ADR-2 shows SUPERSEDES -> ADR-1, and incoming BLOCKS + IMPLEMENTS.
+        // Lineage on ADR-2 shows exactly one SUPERSEDES -> ADR-1 and incoming BLOCKS + IMPLEMENTS.
         let lineage = backend
             .lineage(ns, "plan/adr-2")
             .await
             .unwrap()
             .expect("adr-2 lineage");
         assert_eq!(lineage.node.status, NodeStatus::Active);
-        assert!(
-            lineage.outgoing.iter().any(|e| e.relation == "SUPERSEDES"
-                && e.node.id == "plan/adr-1"
-                && e.node.status == NodeStatus::Superseded),
-            "{lineage:?}"
-        );
+        assert_eq!(lineage.outgoing.len(), 1, "{lineage:?}");
+        assert_eq!(lineage.outgoing[0].relation, "SUPERSEDES");
+        assert_eq!(lineage.outgoing[0].node.id, "plan/adr-1");
+        assert_eq!(lineage.outgoing[0].node.status, NodeStatus::Superseded);
+        assert_eq!(lineage.incoming.len(), 2, "{lineage:?}");
         assert!(
             lineage
                 .incoming
@@ -847,5 +1035,120 @@ mod tests {
                 .any(|e| e.relation == "IMPLEMENTS" && e.node.id == "code/commit-abc"),
             "{lineage:?}"
         );
+        assert!(
+            lineage
+                .incoming
+                .iter()
+                .any(|e| e.relation == "BLOCKS" && e.node.id == "sec/cve-2026-9999"),
+            "{lineage:?}"
+        );
+
+        // Lineage on CVE shows outgoing RESOLVED_BY -> commit-abc (no duplicates after re-upsert).
+        let cve_lineage = backend
+            .lineage(ns, "sec/cve-2026-9999")
+            .await
+            .unwrap()
+            .expect("cve lineage");
+        assert_eq!(cve_lineage.node.status, NodeStatus::Resolved);
+        assert_eq!(
+            cve_lineage
+                .outgoing
+                .iter()
+                .filter(|e| e.relation == "RESOLVED_BY")
+                .count(),
+            1,
+            "{cve_lineage:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn prefiltered_recall_is_not_drowned_out_by_historical_nodes() {
+        let backend = HelixContextBackend::open(
+            &StorageConfig::Memory {
+                database: "sdlc-prefilter-test".into(),
+            },
+            &HybridCacheConfig::default(),
+            ServiceMode::Writer,
+            Arc::new(HashEmbedder::new(64)),
+        )
+        .await
+        .unwrap();
+
+        let ns = "p-prefilter";
+        let mut nodes: Vec<ContextNodeInput> = (0..30)
+            .map(|i| ContextNodeInput {
+                id: format!("plan/old-{i}"),
+                stage: SdlcStage::Planning,
+                kind: "adr".into(),
+                title: format!("Legacy cache timeout policy {i}"),
+                content: "Exact query match cache timeout policy legacy historical decision".into(),
+                status: NodeStatus::Superseded,
+                file_paths: vec![],
+                artifact_ref: None,
+                timestamp: Some(100 + i),
+                supersedes: vec![],
+                resolves: vec![],
+                links: vec![],
+            })
+            .collect();
+        nodes.push(ContextNodeInput {
+            id: "plan/active-current".into(),
+            stage: SdlcStage::Planning,
+            kind: "adr".into(),
+            title: "Current cache timeout policy".into(),
+            content: "Active cache timeout policy for production cluster".into(),
+            status: NodeStatus::Active,
+            file_paths: vec![],
+            artifact_ref: None,
+            timestamp: Some(500),
+            supersedes: vec![],
+            resolves: vec![],
+            links: vec![],
+        });
+
+        backend.upsert_nodes(ns, nodes).await.unwrap();
+
+        for mode in [
+            RecallMode::Semantic,
+            RecallMode::Lexical,
+            RecallMode::Hybrid,
+        ] {
+            let res = backend
+                .recall_context(
+                    ns,
+                    ContextRecallRequest {
+                        query: "cache timeout policy".into(),
+                        k: 3,
+                        mode,
+                        stages: vec![SdlcStage::Planning],
+                        file_paths: vec![],
+                        substring: None,
+                        include_historical: false,
+                    },
+                )
+                .await
+                .unwrap();
+            let ids: Vec<&str> = res.hits.iter().map(|h| h.id.as_str()).collect();
+            assert_eq!(ids, vec!["plan/active-current"], "mode={mode}");
+        }
+
+        // Substring query with active-only filter also skips all 30 superseded nodes.
+        let sub_res = backend
+            .recall_context(
+                ns,
+                ContextRecallRequest {
+                    query: String::new(),
+                    k: 1,
+                    mode: RecallMode::Hybrid,
+                    stages: vec![SdlcStage::Planning],
+                    file_paths: vec![],
+                    substring: Some("cache timeout policy".into()),
+                    include_historical: false,
+                },
+            )
+            .await
+            .unwrap();
+        let sub_ids: Vec<&str> = sub_res.hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(sub_ids, vec!["plan/active-current"]);
     }
 }

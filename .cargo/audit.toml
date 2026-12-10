@@ -4,7 +4,7 @@
 
 [advisories]
 ignore = [
-    # quick-xml 0.38.4 (via object_store 0.12.5, pulled by slatedb 0.17.0 in HelixDB v3.9.0;
+    # quick-xml 0.38.4 (via object_store 0.12.5, pulled by `db` / SlateDB 0.18.1 in HelixDB v3.10.0;
     # fix >=0.41.0): DoS in XML duplicate-attribute checking and `NsReader` namespace parsing.
     # `object_store` only parses XML responses from the operator-configured S3/RustFS endpoint,
     # never untrusted user XML. Remove once HelixDB's `slatedb` upgrades past `object_store 0.12`.

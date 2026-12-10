@@ -9,7 +9,7 @@
 //!
 //! Backends:
 //! - [`remote`] (feature `remote`): HTTP client for the dedicated `valerie-context` service
-//!   (embedded HelixDB v3.9.0 + local Qwen3-Embedding-0.6B).
+//!   (embedded HelixDB v3.10.0 + local Qwen3-Embedding-0.6B).
 //! - [`keyword`]: in memory, word overlap only. For lightweight dev and tests without a context service.
 
 use std::sync::Arc;
@@ -138,7 +138,7 @@ pub trait MemoryStore: Send + Sync {
 /// Opens and creates namespaces.
 #[async_trait]
 pub trait MemoryBackend: Send + Sync {
-    /// Recorded with benchmark results, e.g. `helix-db v3.9.0 embedded (writer) + qwen3-embedding-0.6b-int8 (768d)`.
+    /// Recorded with benchmark results, e.g. `helix-db v3.10.0 embedded (writer) + qwen3-embedding-0.6b-int8 (768d)`.
     fn describe(&self) -> String;
     /// An existing namespace whose last build was committed, if there is one.
     async fn open(&self, namespace: &str) -> Result<Option<Arc<dyn MemoryStore>>>;
