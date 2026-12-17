@@ -623,7 +623,7 @@ from the repo root, all running as nonroot uid `65532` and carrying `LICENSE`/`N
   in-process `Qwen3-Embedding-0.6B` INT8 ONNX. It persists data on RustFS (`valerie-helix` bucket)
   with bounded local NVMe hybrid caches and exposes `/readyz` on `:8789`.
 - **The `valerie-runner` image** runs on `debian:trixie-slim` with `sh`, `git` and pinned Apache-2.0
-  `rtk` (`v1.3.0`, `--no-default-features`; the build fails if BUSL-1.1 `rtk-engine` enters its
+  `rtk` (`v1.4.0`, `--no-default-features`; the build fails if BUSL-1.1 `rtk-engine` enters its
   dependency graph). It executes ephemeral server-side runs with no durable storage and exposes
   `/healthz` on `:8791`.
 - **The `valerie-backend` image** runs on `debian:trixie-slim` with the trunk-built dashboard at `/`
@@ -765,4 +765,4 @@ arm64 (each with a `.sha256`) to that release. A failed publish can be rerun by 
 ## License
 
 valerie is licensed under the [Apache License, Version 2.0](LICENSE). See [`NOTICE`](NOTICE) for
-attribution, including the rtk binary that ships in the backend image.
+attribution, including the rtk binary that ships in the backend and runner images.

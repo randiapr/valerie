@@ -12,8 +12,8 @@
 
 ARG RUST_IMAGE=rust:1.100-trixie
 ARG RUNTIME_IMAGE=debian:trixie-slim
-ARG RTK_VERSION=v1.3.0
-ARG RTK_REV=b3693b49c56ce2bf8d6529600a8a586345a6f226
+ARG RTK_VERSION=v1.4.0
+ARG RTK_REV=53db0fe8254ac6589b4c7f8ff8e4d00b880a3a56
 
 FROM ${RUST_IMAGE} AS build
 WORKDIR /src
@@ -62,6 +62,7 @@ COPY --from=build --chown=65532:65532 /out/workspaces /tmp/valerie-workspaces
 ENV VALERIE_RUNNER_LISTEN=0.0.0.0:8791 \
     VALERIE_RUNNER_WORK_DIR=/tmp/valerie-workspaces \
     HOME=/home/nonroot \
+    RTK_TELEMETRY_DISABLED=1 \
     RUST_LOG=valerie_runner=info
 USER 65532:65532
 EXPOSE 8791

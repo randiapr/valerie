@@ -91,7 +91,8 @@ pub async fn run_shell(
         .env("NO_COLOR", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat")
-        .env("PAGER", "cat");
+        .env("PAGER", "cat")
+        .env("RTK_TELEMETRY_DISABLED", "1");
     #[cfg(unix)]
     cmd.process_group(0);
 
@@ -204,6 +205,20 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(out.stdout.trim(), "[]");
+    }
+
+    #[tokio::test]
+    async fn disables_rtk_telemetry_in_shell_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = run_shell(
+            "echo \"$RTK_TELEMETRY_DISABLED\"",
+            dir.path(),
+            Duration::from_secs(5),
+            &ExecLimits::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.stdout.trim(), "1");
     }
 
     #[tokio::test]

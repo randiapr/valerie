@@ -15,8 +15,8 @@ ARG RUST_IMAGE=rust:1.100-trixie
 ARG RUNTIME_IMAGE=debian:trixie-slim
 # rtk's release tag and the commit it must resolve to. `just install-rtk` installs the same
 # build locally: keep both in sync when bumping (crates/core/src/rtk.rs is checked against it).
-ARG RTK_VERSION=v1.3.0
-ARG RTK_REV=b3693b49c56ce2bf8d6529600a8a586345a6f226
+ARG RTK_VERSION=v1.4.0
+ARG RTK_REV=53db0fe8254ac6589b4c7f8ff8e4d00b880a3a56
 
 # The dashboard's trunk build, served by the backend so the API stays same-origin (it calls
 # relative /api URLs).
@@ -112,7 +112,8 @@ data_dir = "/data"
 dashboard_dir = "/dashboard"
 EOF
 ENV VALERIE_CONFIG=/etc/valerie/valerie.toml \
-    HOME=/home/nonroot
+    HOME=/home/nonroot \
+    RTK_TELEMETRY_DISABLED=1
 USER 65532:65532
 EXPOSE 8787
 ENTRYPOINT ["/usr/local/bin/valerie-backend"]

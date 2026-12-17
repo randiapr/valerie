@@ -7,9 +7,10 @@ valerie's compression engine (crates/compression) is original work. It follows i
 compression engine and proxy of rtk (https://github.com/rtk-ai/rtk), which are BUSL-1.1, but
 contains none of their code.
 
-Third-party software shipped in the valerie-backend container image (crates/backend/Dockerfile):
+Third-party software shipped in the valerie-backend and valerie-runner container images
+(crates/backend/Dockerfile, crates/runner/Dockerfile):
 
-  rtk 1.3.0 (https://github.com/rtk-ai/rtk, commit b3693b49c56ce2bf8d6529600a8a586345a6f226),
+  rtk 1.4.0 (https://github.com/rtk-ai/rtk, commit 53db0fe8254ac6589b4c7f8ff8e4d00b880a3a56),
   built with --no-default-features: the Apache-2.0 "rtk-oss" edition, without rtk's BUSL-1.1
   compression engine.
   Copyright 2026 RTK AI Labs. Licensed under the Apache License, Version 2.0; its license is
