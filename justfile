@@ -9,9 +9,9 @@ compose := "docker compose -f deploy/docker-compose.yml --env-file .env"
 compose_local := "docker compose -f deploy/docker-compose.local.yml --env-file .env"
 backend_config := "config/valerie.toml"
 locomo_commit := "3eb6f2c585f5e1699204e3c3bdf7adc5c28cb376"
-# rtk for server-side runs: the Apache-2.0 edition of this commit (tag v1.3.0). Keep in sync with
-# RTK_VERSION / RTK_REV in crates/backend/Dockerfile.
-rtk_rev := "b3693b49c56ce2bf8d6529600a8a586345a6f226"
+# rtk for server-side runs: the Apache-2.0 edition of this commit (tag v1.4.0). Keep in sync with
+# RTK_VERSION / RTK_REV in crates/backend/Dockerfile and crates/runner/Dockerfile.
+rtk_rev := "53db0fe8254ac6589b4c7f8ff8e4d00b880a3a56"
 locomo_sha256 := "79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4"
 
 # List recipes

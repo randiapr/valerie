@@ -356,6 +356,7 @@ impl Gateway {
         if !self.compressor.enabled() {
             return body;
         }
+        let started = Instant::now();
         let stats = self.compressor.rewrite(run, dialect, &mut request).await;
         let rewritten = match serde_json::to_vec(&request) {
             Ok(b) => Bytes::from(b),
@@ -364,6 +365,16 @@ impl Gateway {
                 return body;
             }
         };
+        let elapsed_us = started.elapsed().as_micros() as u64;
+        tracing::debug!(
+            %run,
+            vendor = dialect.as_str(),
+            shortened = stats.shortened,
+            normalized = stats.normalized,
+            saved_tokens = stats.saved_tokens,
+            elapsed_us,
+            "compressed gateway request"
+        );
         if stats.saved_tokens > 0 {
             let input = estimate_bytes(body.len());
             let savings = RtkSavings {

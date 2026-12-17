@@ -28,11 +28,14 @@ const TAIL_LINES: usize = 20;
 /// Lines kept from the middle by `head-tail` because they look like errors or warnings.
 const MAX_SIGNAL_LINES: usize = 24;
 /// Words that make a line worth keeping from the middle of a log (matched lowercase).
-const SIGNALS: [&str; 14] = [
+const SIGNALS: [&str; 18] = [
     "error",
     "fail",
     "panic",
     "fatal",
+    "critical",
+    "severe",
+    "emerg",
     "exception",
     "traceback",
     "warning",
@@ -43,6 +46,7 @@ const SIGNALS: [&str; 14] = [
     "abort",
     "[stderr]",
     "timed out",
+    "timeout",
 ];
 /// Lines `outline` may keep before it gives up in favour of `head-tail`.
 const OUTLINE_MAX_LINES: usize = 60;
@@ -323,6 +327,35 @@ mod tests {
         assert!(r.body.contains("[… 77 lines elided …]"), "{}", r.body);
         assert!(r.body.contains("test case_180 ... ok"), "20-line tail kept");
         assert!(r.body.ends_with("test case_199 ... ok"));
+    }
+
+    #[test]
+    fn head_tail_keeps_extended_severity_and_timeout_signals() {
+        let mut lines: Vec<String> = (0..200)
+            .map(|i| format!("2026-12-17T10:00:{:02}Z INFO worker tick {i}", i % 60))
+            .collect();
+        lines[60] = "2026-12-17T10:01:00Z CRITICAL: disk pool full".into();
+        lines[90] = "2026-12-17T10:01:30Z SEVERE: replica checksum mismatch".into();
+        lines[120] = "2026-12-17T10:02:00Z EMERG: kernel watchdog triggered".into();
+        lines[150] = "2026-12-17T10:02:30Z upstream request timeout after 30s".into();
+        let r = rendered(&lines.join("\n"));
+        assert_eq!(r.strategy, "head-tail");
+        assert!(r.body.contains("CRITICAL: disk pool full"), "{}", r.body);
+        assert!(
+            r.body.contains("SEVERE: replica checksum mismatch"),
+            "{}",
+            r.body
+        );
+        assert!(
+            r.body.contains("EMERG: kernel watchdog triggered"),
+            "{}",
+            r.body
+        );
+        assert!(
+            r.body.contains("upstream request timeout after 30s"),
+            "{}",
+            r.body
+        );
     }
 
     #[test]

@@ -10,6 +10,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and valerie adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (pre-1.0: MINOR bumps may include breaking changes).
 
+## [0.7.4] - 2026-12-17
+
+### Changed
+
+- Bumped the pinned Apache-2.0 `rtk` (`--no-default-features`) release from `v1.3.0` to `v1.4.0`
+  (`53db0fe8254ac6589b4c7f8ff8e4d00b880a3a56`) across `justfile`, `crates/backend/Dockerfile`,
+  `crates/runner/Dockerfile`, `NOTICE`, and `README.md`, and extended
+  `rtk_pin_is_the_same_everywhere` to guard both Dockerfiles and `README.md` against pin drift.
+- `valerie-core`:
+  - Set `RTK_TELEMETRY_DISABLED=1` on every `Rtk` subprocess invocation (`rtk.rs`), scrubbed shell
+    command (`exec.rs`), and the `valerie-backend` / `valerie-runner` container images so
+    server-side `rtk` calls never emit telemetry pings or consent prompts.
+  - Added `v1.4.0`-gated live `rtk rewrite` checks covering diff-bearing `jj log -p` passthrough
+    and `npx jest run` rewriting.
+- `valerie-compression`:
+  - Extended `head-tail` signal matching in `engine/render.rs` with `critical`, `severe`, `emerg`,
+    and `timeout` so high-severity log lines in the middle of large outputs survive elision.
+- `valerie-backend`:
+  - Recorded microsecond compression pipeline timing (`elapsed_us`) via structured `tracing::debug!`
+    in `Gateway::compress` without changing Iceberg schemas or prompt-cache stability.
+
 ## [0.7.3] - 2026-12-10
 
 ### Changed

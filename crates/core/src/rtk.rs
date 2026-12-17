@@ -91,6 +91,7 @@ impl Rtk {
     fn command(&self, cwd: &Path) -> Option<Command> {
         let mut cmd = Command::new(self.bin.as_ref()?);
         cmd.current_dir(cwd)
+            .env("RTK_TELEMETRY_DISABLED", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -98,7 +99,7 @@ impl Rtk {
         Some(cmd)
     }
 
-    /// `rtk --version`, e.g. `rtk 1.3.0`.
+    /// `rtk --version`, e.g. `rtk 1.4.0`.
     pub async fn version(&self) -> Option<String> {
         let mut cmd = self.command(Path::new("."))?;
         cmd.arg("--version");
@@ -403,18 +404,30 @@ mod tests {
         // Leading `-` must not be parsed by `rtk rewrite` as its own flag (e.g. `--help`).
         assert_eq!(rtk.rewrite("--help", &dir).await, Rewrite::Unchanged);
         // v1.3.0 added infrastructure filters (terraform, opentofu, nix, ansible).
-        if let Some(ver) = rtk.version().await
-            && rtk_at_least(&ver, (1, 3, 0))
-        {
-            assert_eq!(
-                rtk.rewrite("terraform plan", &dir).await,
-                Rewrite::Rewritten("rtk terraform plan".into())
-            );
+        if let Some(ver) = rtk.version().await {
+            if rtk_at_least(&ver, (1, 3, 0)) {
+                assert_eq!(
+                    rtk.rewrite("terraform plan", &dir).await,
+                    Rewrite::Rewritten("rtk terraform plan".into())
+                );
+            }
+            // v1.4.0 excludes diff-bearing `jj log` flags and drops leading `run` on `jest`.
+            if rtk_at_least(&ver, (1, 4, 0)) {
+                assert_eq!(
+                    rtk.rewrite("jj log", &dir).await,
+                    Rewrite::Rewritten("rtk jj log".into())
+                );
+                assert_eq!(rtk.rewrite("jj log -p", &dir).await, Rewrite::Unchanged);
+                assert_eq!(
+                    rtk.rewrite("npx jest run", &dir).await,
+                    Rewrite::Rewritten("rtk jest".into())
+                );
+            }
         }
     }
 
-    /// The rtk this wrapper is checked against is pinned across local install, Docker image,
-    /// NOTICE and README.
+    /// The rtk this wrapper is checked against is pinned across local install, backend and
+    /// runner Docker images, NOTICE and README.
     #[test]
     fn rtk_pin_is_the_same_everywhere() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -430,26 +443,46 @@ mod tests {
                 .unwrap_or_else(|| panic!("no commit in `{line}`"))
                 .to_owned()
         };
+        let version_in = |text: &str, file: &str| -> String {
+            text.lines()
+                .find_map(|l| l.trim().strip_prefix("ARG RTK_VERSION="))
+                .unwrap_or_else(|| panic!("{file} must define ARG RTK_VERSION"))
+                .to_owned()
+        };
         let justfile_text = read("justfile");
-        let dockerfile_text = read("crates/backend/Dockerfile");
+        let backend_df = read("crates/backend/Dockerfile");
+        let runner_df = read("crates/runner/Dockerfile");
         let notice_text = read("NOTICE");
+        let readme_text = read("README.md");
 
         let justfile = commit_after(&justfile_text, "rtk_rev");
-        let dockerfile = commit_after(&dockerfile_text, "ARG RTK_REV");
+        let backend_rev = commit_after(&backend_df, "ARG RTK_REV");
+        let runner_rev = commit_after(&runner_df, "ARG RTK_REV");
         assert_eq!(
-            justfile, dockerfile,
-            "justfile rtk_rev vs Dockerfile RTK_REV"
+            justfile, backend_rev,
+            "justfile rtk_rev vs backend Dockerfile RTK_REV"
+        );
+        assert_eq!(
+            backend_rev, runner_rev,
+            "backend Dockerfile RTK_REV vs runner Dockerfile RTK_REV"
         );
         assert!(
-            notice_text.contains(&dockerfile),
-            "NOTICE must name pinned commit {dockerfile}"
+            notice_text.contains(&backend_rev),
+            "NOTICE must name pinned commit {backend_rev}"
+        );
+        assert!(
+            notice_text.contains("crates/backend/Dockerfile")
+                && notice_text.contains("crates/runner/Dockerfile"),
+            "NOTICE must name both backend and runner Dockerfiles"
         );
 
-        let tag = dockerfile_text
-            .lines()
-            .find_map(|l| l.trim().strip_prefix("ARG RTK_VERSION="))
-            .expect("Dockerfile ARG RTK_VERSION");
-        let semver = tag.strip_prefix('v').unwrap_or(tag);
+        let tag = version_in(&backend_df, "crates/backend/Dockerfile");
+        let runner_tag = version_in(&runner_df, "crates/runner/Dockerfile");
+        assert_eq!(
+            tag, runner_tag,
+            "backend Dockerfile RTK_VERSION vs runner Dockerfile RTK_VERSION"
+        );
+        let semver = tag.strip_prefix('v').unwrap_or(&tag);
         assert!(
             justfile_text.contains(&format!("tag {tag}")),
             "justfile comment must name tag {tag}"
@@ -457,6 +490,10 @@ mod tests {
         assert!(
             notice_text.contains(&format!("rtk {semver}")),
             "NOTICE must name rtk {semver}"
+        );
+        assert!(
+            readme_text.contains(&format!("`{tag}`")),
+            "README.md must name tag `{tag}`"
         );
     }
 }
