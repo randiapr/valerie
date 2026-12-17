@@ -1,7 +1,8 @@
 // Copyright 2026 Randi Apriansyah
 // SPDX-License-Identifier: Apache-2.0
 
-//! Prints agent events to the terminal.
+//! Prints agent events to the terminal for non-interactive subcommands (`runs show`, `runs follow`)
+//! and post-session summaries after leaving the TUI alternate screen.
 
 use std::io::{IsTerminal, Write};
 use std::sync::Mutex;
@@ -9,10 +10,15 @@ use std::sync::Mutex;
 use valerie_core::EventSink;
 use valerie_types::{AgentEvent, RunStatus, Usage, format_usd};
 
-const MAX_OUTPUT_LINES: usize = 12;
+use crate::diff::{self, DiffKind};
+use crate::redact;
 
-/// The banner an interactive `valerie` prints when it starts.
-const GREETING: &str = include_str!("greeting art");
+const COMPACT_HEAD_LINES: usize = 5;
+const COMPACT_TAIL_LINES: usize = 7;
+const COMPACT_DIFF_LINES: usize = 24;
+
+/// The banner printed at the top of an interactive session.
+pub const GREETING: &str = include_str!("greeting art");
 
 struct Style {
     color: bool,
@@ -75,11 +81,10 @@ impl Printer {
                     _ => s.dim(status.as_str()),
                 };
                 match error {
-                    Some(e) => writeln!(out, "● {label}: {}", s.red(e)),
+                    Some(e) => writeln!(out, "● {label}: {}", s.red(&redact::scrub_secrets(e))),
                     None => writeln!(out, "● {label}"),
                 }
             }
-            // Shown by `runs show`/`follow`; a live session's own user just typed it.
             AgentEvent::UserMessage { text } => {
                 writeln!(out, "\n{} {}", s.cyan(">"), s.bold(text.trim()))
             }
@@ -87,12 +92,46 @@ impl Printer {
             AgentEvent::ToolCall { name, args, .. } => {
                 let summary = match (name.as_str(), args) {
                     ("shell", a) => format!("$ {}", a["command"].as_str().unwrap_or("?")),
+                    ("write_file", a) => {
+                        let path = a["path"].as_str().unwrap_or("");
+                        let lines = a["content"].as_str().map_or(0, |c| c.lines().count());
+                        format!("write_file {path} ({lines} lines)")
+                    }
                     (_, a) => {
                         let path = a["path"].as_str().or_else(|| a["hash"].as_str());
                         format!("{name} {}", path.unwrap_or(""))
                     }
                 };
-                writeln!(out, "{}", s.cyan(&summary))
+                let _ = writeln!(out, "{}", s.cyan(&summary));
+                if name == "edit_file"
+                    && let Some(diff_lines) = diff::edit_file_diff(args)
+                {
+                    let limit = if self.verbose {
+                        usize::MAX
+                    } else {
+                        COMPACT_DIFF_LINES
+                    };
+                    for dl in diff_lines.iter().take(limit) {
+                        let line = match dl.kind {
+                            DiffKind::Delete => s.red(&format!("  - {}", dl.text)),
+                            DiffKind::Insert => s.green(&format!("  + {}", dl.text)),
+                            DiffKind::Context => s.dim(&format!("    {}", dl.text)),
+                            DiffKind::Separator => s.dim("  ···"),
+                        };
+                        let _ = writeln!(out, "{line}");
+                    }
+                    if diff_lines.len() > limit {
+                        let _ = writeln!(
+                            out,
+                            "  {}",
+                            s.dim(&format!(
+                                "… {} more diff lines (--verbose)",
+                                diff_lines.len() - limit
+                            ))
+                        );
+                    }
+                }
+                Ok(())
             }
             AgentEvent::ToolResult {
                 output,
@@ -104,25 +143,29 @@ impl Printer {
                 if let Some(r) = rewritten {
                     let _ = writeln!(out, "  {}", s.dim(&format!("↳ via {r}")));
                 }
-                // Skip the shell header; show the body.
                 let body = output
                     .split_once("\n---\n")
                     .map_or(output.as_str(), |(_, b)| b);
                 let lines: Vec<&str> = body.lines().collect();
-                let limit = if self.verbose {
-                    usize::MAX
+                if self.verbose {
+                    for line in &lines {
+                        let _ = writeln!(out, "  {}", s.dim(line));
+                    }
                 } else {
-                    MAX_OUTPUT_LINES
-                };
-                for line in lines.iter().take(limit) {
-                    let _ = writeln!(out, "  {}", s.dim(line));
-                }
-                if lines.len() > limit {
-                    let _ = writeln!(
-                        out,
-                        "  {}",
-                        s.dim(&format!("… {} more lines (--verbose)", lines.len() - limit))
-                    );
+                    let ht = diff::head_tail_lines(&lines, COMPACT_HEAD_LINES, COMPACT_TAIL_LINES);
+                    for line in ht.head {
+                        let _ = writeln!(out, "  {}", s.dim(line));
+                    }
+                    if ht.omitted > 0 {
+                        let _ = writeln!(
+                            out,
+                            "  {}",
+                            s.dim(&format!("… {} lines omitted (--verbose)", ht.omitted))
+                        );
+                    }
+                    for line in ht.tail {
+                        let _ = writeln!(out, "  {}", s.dim(line));
+                    }
                 }
                 match (is_error, exit_code) {
                     (true, _) => writeln!(out, "  {}", s.red("tool error")),
@@ -149,56 +192,46 @@ impl Printer {
                     r.saved_tokens, r.commands
                 ))
             ),
-            AgentEvent::Error { message } => writeln!(out, "{}", s.red(message)),
+            AgentEvent::Error { message } => {
+                writeln!(out, "{}", s.red(&redact::scrub_secrets(message)))
+            }
         };
     }
 
     pub fn print_totals(&self) {
         let t = self.totals.lock().unwrap_or_else(|e| e.into_inner());
-        if t.input_tokens + t.output_tokens == 0 {
-            return;
-        }
-        println!(
-            "{}",
-            self.style.dim(&format!(
-                "{} · {} in ({} cached) / {} out · {}",
-                t.model,
-                t.input_tokens,
-                t.cache_read_tokens,
-                t.output_tokens,
-                format_usd(t.cost_micros)
-            ))
-        );
+        print_usage_line(&self.style, &t);
+    }
+
+    pub fn print_usage(&self, usage: &Usage) {
+        print_usage_line(&self.style, usage);
     }
 
     pub fn heading(&self, s: &str) {
         println!("{}", self.style.bold(s));
     }
 
-    /// A quiet status line (e.g. what memory recalled). Never panics on a closed terminal.
+    /// A quiet status line. Never panics on a closed terminal.
     pub fn note(&self, s: &str) {
         let _ = writeln!(std::io::stdout(), "{}", self.style.dim(s));
     }
-
-    /// Something that went wrong, in red. Never panics on a closed terminal.
-    pub fn error(&self, s: &str) {
-        let _ = writeln!(std::io::stdout(), "{}", self.style.red(s));
-    }
-
-    /// The `valerie` banner, then a blank line. Each line is painted on its own so a wrapped
-    /// or interrupted line never leaves the terminal colored.
-    pub fn greeting(&self) {
-        let mut out = std::io::stdout().lock();
-        for line in GREETING.trim_end().lines() {
-            let _ = writeln!(out, "{}", self.style.cyan(line.trim_end()));
-        }
-        let _ = writeln!(out);
-    }
 }
 
-/// `println!` that doesn't panic when the terminal is gone.
-pub fn say(s: impl std::fmt::Display) {
-    let _ = writeln!(std::io::stdout(), "{s}");
+fn print_usage_line(style: &Style, t: &Usage) {
+    if t.input_tokens + t.output_tokens == 0 {
+        return;
+    }
+    println!(
+        "{}",
+        style.dim(&format!(
+            "{} · {} in ({} cached) / {} out · {}",
+            t.model,
+            t.input_tokens,
+            t.cache_read_tokens,
+            t.output_tokens,
+            format_usd(t.cost_micros)
+        ))
+    );
 }
 
 impl EventSink for Printer {

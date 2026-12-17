@@ -241,9 +241,13 @@ pub struct CreateRunResponse {
 
 /// `POST /api/sessions`: an interactive CLI session. The agent runs on the user's machine;
 /// its model calls go through the backend's gateway under the returned run id.
+///
+/// The active LLM model is governed by the dashboard per Core SDLC Role; CLI clients must omit
+/// `model` (any non-`None` value is rejected by the backend).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CreateSessionRequest {
-    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     /// A label for the user's working directory (its name, not a full path).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
@@ -256,6 +260,12 @@ pub struct CreateSessionRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CreateSessionResponse {
     pub run_id: RunId,
+    /// The dashboard-governed model assigned to this session for the caller's [`SdlcRole`].
+    #[serde(default)]
+    pub model: String,
+    /// The caller's assigned Core SDLC Role used to resolve [`Self::model`].
+    #[serde(default)]
+    pub sdlc_role: SdlcRole,
     /// The session's long-term memory; `None` when the backend has memory off or the session
     /// has no project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -588,6 +598,158 @@ impl FromStr for Permission {
     }
 }
 
+/// Default governed model assigned to Core SDLC Roles before an admin customizes them in the
+/// dashboard LLM Provider menu.
+pub const DEFAULT_GOVERNED_MODEL: &str = "claude-opus-5-5";
+
+fn default_governed_model() -> String {
+    DEFAULT_GOVERNED_MODEL.to_owned()
+}
+
+/// Core SDLC Role assigned to a user account in the dashboard Users UI.
+///
+/// The backend resolves each user's `SdlcRole` against [`SdlcRoleModels`] when opening an
+/// interactive CLI session so LLM model selection is governed exclusively by the dashboard.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SdlcRole {
+    Architect,
+    #[default]
+    Developer,
+    Reviewer,
+    Security,
+    Qa,
+    Devops,
+}
+
+impl SdlcRole {
+    /// All Core SDLC Roles in dashboard display order.
+    pub const ALL: [Self; 6] = [
+        Self::Architect,
+        Self::Developer,
+        Self::Reviewer,
+        Self::Security,
+        Self::Qa,
+        Self::Devops,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Architect => "architect",
+            Self::Developer => "developer",
+            Self::Reviewer => "reviewer",
+            Self::Security => "security",
+            Self::Qa => "qa",
+            Self::Devops => "devops",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Architect => "Architect",
+            Self::Developer => "Developer",
+            Self::Reviewer => "Reviewer",
+            Self::Security => "Security",
+            Self::Qa => "QA",
+            Self::Devops => "DevOps",
+        }
+    }
+}
+
+impl fmt::Display for SdlcRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SdlcRole {
+    type Err = UnknownVariant;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "architect" => Ok(Self::Architect),
+            "developer" => Ok(Self::Developer),
+            "reviewer" => Ok(Self::Reviewer),
+            "security" => Ok(Self::Security),
+            "qa" => Ok(Self::Qa),
+            "devops" => Ok(Self::Devops),
+            _ => Err(UnknownVariant(s.to_owned())),
+        }
+    }
+}
+
+/// Dashboard-governed LLM model contract keyed by Core SDLC Role.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SdlcRoleModels {
+    #[serde(default = "default_governed_model")]
+    pub architect: String,
+    #[serde(default = "default_governed_model")]
+    pub developer: String,
+    #[serde(default = "default_governed_model")]
+    pub reviewer: String,
+    #[serde(default = "default_governed_model")]
+    pub security: String,
+    #[serde(default = "default_governed_model")]
+    pub qa: String,
+    #[serde(default = "default_governed_model")]
+    pub devops: String,
+}
+
+impl Default for SdlcRoleModels {
+    fn default() -> Self {
+        Self::uniform(DEFAULT_GOVERNED_MODEL)
+    }
+}
+
+impl SdlcRoleModels {
+    /// Maps every Core SDLC Role to the same `model`.
+    pub fn uniform(model: impl Into<String>) -> Self {
+        let m = model.into();
+        Self {
+            architect: m.clone(),
+            developer: m.clone(),
+            reviewer: m.clone(),
+            security: m.clone(),
+            qa: m.clone(),
+            devops: m,
+        }
+    }
+
+    pub fn model_for(&self, role: SdlcRole) -> &str {
+        match role {
+            SdlcRole::Architect => &self.architect,
+            SdlcRole::Developer => &self.developer,
+            SdlcRole::Reviewer => &self.reviewer,
+            SdlcRole::Security => &self.security,
+            SdlcRole::Qa => &self.qa,
+            SdlcRole::Devops => &self.devops,
+        }
+    }
+
+    pub fn set_for(&mut self, role: SdlcRole, model: String) {
+        match role {
+            SdlcRole::Architect => self.architect = model,
+            SdlcRole::Developer => self.developer = model,
+            SdlcRole::Reviewer => self.reviewer = model,
+            SdlcRole::Security => self.security = model,
+            SdlcRole::Qa => self.qa = model,
+            SdlcRole::Devops => self.devops = model,
+        }
+    }
+
+    pub fn iter(&self) -> [(SdlcRole, &str); 6] {
+        [
+            (SdlcRole::Architect, self.architect.as_str()),
+            (SdlcRole::Developer, self.developer.as_str()),
+            (SdlcRole::Reviewer, self.reviewer.as_str()),
+            (SdlcRole::Security, self.security.as_str()),
+            (SdlcRole::Qa, self.qa.as_str()),
+            (SdlcRole::Devops, self.devops.as_str()),
+        ]
+    }
+}
+
 /// Authenticated user profile and RBAC permissions carried as JSON in [`CSRF_TOKEN_HEADER`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserProfile {
@@ -596,6 +758,8 @@ pub struct UserProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub role: Role,
+    #[serde(default)]
+    pub sdlc_role: SdlcRole,
     pub permissions: Vec<Permission>,
 }
 
@@ -605,8 +769,14 @@ impl UserProfile {
             email,
             name,
             role,
+            sdlc_role: SdlcRole::Developer,
             permissions: role.permissions(),
         }
+    }
+
+    pub fn with_sdlc_role(mut self, sdlc_role: SdlcRole) -> Self {
+        self.sdlc_role = sdlc_role;
+        self
     }
 
     pub fn has_permission(&self, perm: Permission) -> bool {
@@ -733,6 +903,8 @@ pub struct UserSummary {
     pub email: String,
     pub name: String,
     pub role: Role,
+    #[serde(default)]
+    pub sdlc_role: SdlcRole,
     pub disabled: bool,
     pub created_at: Timestamp,
 }
@@ -745,15 +917,19 @@ pub struct CreateUserRequest {
     pub password: String,
     #[serde(default)]
     pub role: Role,
+    #[serde(default)]
+    pub sdlc_role: SdlcRole,
 }
 
-/// `PATCH /api/users/{email}`: update an account's name, role, and/or disabled state.
+/// `PATCH /api/users/{email}`: update an account's name, role, SDLC role, and/or disabled state.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateUserRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<Role>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdlc_role: Option<SdlcRole>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disabled: Option<bool>,
 }
@@ -782,6 +958,8 @@ pub struct Me {
     #[serde(default)]
     pub role: Role,
     #[serde(default)]
+    pub sdlc_role: SdlcRole,
+    #[serde(default)]
     pub permissions: Vec<Permission>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub organization: Option<Organization>,
@@ -798,6 +976,7 @@ impl Me {
             email: self.email.clone(),
             name: self.name.clone(),
             role: self.role,
+            sdlc_role: self.sdlc_role,
             permissions,
         }
     }
@@ -822,6 +1001,9 @@ pub struct LlmStatus {
     pub google_upstream_ok: bool,
     /// Whether the gateway compresses tool output in model calls (Anthropic and Gemini).
     pub compressed: bool,
+    /// Dashboard-governed model contract mapped by Core SDLC Role.
+    #[serde(default)]
+    pub role_models: SdlcRoleModels,
 }
 
 /// Where a provider's active API key is currently sourced from.
@@ -871,6 +1053,9 @@ pub struct LlmSettingsResponse {
     pub anthropic: LlmProviderSettings,
     pub google: LlmProviderSettings,
     pub allowed_models: Vec<String>,
+    /// Dashboard-governed active model per Core SDLC Role.
+    #[serde(default)]
+    pub role_models: SdlcRoleModels,
     pub max_tokens_cap: u64,
     pub session_idle_timeout_secs: u64,
     pub encryption_configured: bool,
@@ -906,6 +1091,9 @@ pub struct UpdateLlmSettingsRequest {
     #[serde(default)]
     pub google_api_key: ApiKeyUpdate,
     pub allowed_models: Vec<String>,
+    /// Dashboard-governed active model per Core SDLC Role.
+    #[serde(default)]
+    pub role_models: SdlcRoleModels,
     pub max_tokens_cap: u64,
     pub session_idle_timeout_secs: u64,
 }
@@ -1209,13 +1397,45 @@ mod tests {
         let update = UpdateUserRequest {
             name: Some("Alice B".into()),
             role: Some(Role::Lead),
+            sdlc_role: Some(SdlcRole::Architect),
             disabled: None,
         };
         let encoded = serde_json::to_string(&update).unwrap();
         assert!(!encoded.contains("disabled"));
+        assert!(encoded.contains("\"sdlc_role\":\"architect\""));
         assert_eq!(
             serde_json::from_str::<UpdateUserRequest>(&encoded).unwrap(),
             update
         );
+    }
+
+    #[test]
+    fn sdlc_roles_and_role_models_round_trip_with_defaults() {
+        for role in SdlcRole::ALL {
+            assert_eq!(role.as_str().parse::<SdlcRole>().unwrap(), role);
+            assert_eq!(
+                role.as_str().to_uppercase().parse::<SdlcRole>().unwrap(),
+                role
+            );
+            assert!(!role.label().is_empty());
+        }
+        assert!("manager".parse::<SdlcRole>().is_err());
+
+        // Legacy empty JSON populates every role with the default governed model.
+        let legacy: SdlcRoleModels = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy, SdlcRoleModels::default());
+        for role in SdlcRole::ALL {
+            assert_eq!(legacy.model_for(role), DEFAULT_GOVERNED_MODEL);
+        }
+
+        let mut models = SdlcRoleModels::default();
+        models.set_for(SdlcRole::Developer, "gemini-3.5-flash-lite".into());
+        models.set_for(SdlcRole::Security, "claude-sonnet-5-5".into());
+        let json = serde_json::to_string(&models).unwrap();
+        let back: SdlcRoleModels = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, models);
+        assert_eq!(back.model_for(SdlcRole::Developer), "gemini-3.5-flash-lite");
+        assert_eq!(back.model_for(SdlcRole::Security), "claude-sonnet-5-5");
+        assert_eq!(back.model_for(SdlcRole::Architect), DEFAULT_GOVERNED_MODEL);
     }
 }

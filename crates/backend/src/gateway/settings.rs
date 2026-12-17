@@ -27,8 +27,9 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
+use valerie_core::Vendor;
 use valerie_storage::{CatalogConfig, ObjectError, ObjectStore};
-use valerie_types::{ApiKeyUpdate, LlmStoredKeyState, UpdateLlmSettingsRequest};
+use valerie_types::{ApiKeyUpdate, LlmStoredKeyState, SdlcRoleModels, UpdateLlmSettingsRequest};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::config::{ENV_LLM_MASTER_KEY, ENV_LLM_MASTER_KEY_PREVIOUS};
@@ -92,6 +93,8 @@ pub struct LlmConfig {
     pub google_upstream: String,
     /// Model ids sessions may use; a trailing `*` matches a prefix.
     pub allowed_models: Vec<String>,
+    /// Dashboard-governed model assigned to CLI sessions per Core SDLC Role.
+    pub role_models: SdlcRoleModels,
     /// Largest `max_tokens` / `maxOutputTokens` a call may ask for.
     pub max_tokens_cap: u64,
     /// A CLI session unheard from (no model call, no heartbeat) for this long is closed as
@@ -105,6 +108,7 @@ impl Default for LlmConfig {
             upstream: ANTHROPIC_UPSTREAM.to_owned(),
             google_upstream: GOOGLE_UPSTREAM.to_owned(),
             allowed_models: vec!["claude-*".to_owned(), "gemini-*".to_owned()],
+            role_models: SdlcRoleModels::default(),
             max_tokens_cap: 64_000,
             session_idle_timeout_secs: 600,
         }
@@ -375,6 +379,8 @@ struct LlmSettingsDoc {
     anthropic_upstream: String,
     google_upstream: String,
     allowed_models: Vec<String>,
+    #[serde(default)]
+    role_models: SdlcRoleModels,
     max_tokens_cap: u64,
     session_idle_timeout_secs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -395,6 +401,7 @@ impl Default for LlmSettingsDoc {
             anthropic_upstream: cfg.upstream,
             google_upstream: cfg.google_upstream,
             allowed_models: cfg.allowed_models,
+            role_models: cfg.role_models,
             max_tokens_cap: cfg.max_tokens_cap,
             session_idle_timeout_secs: cfg.session_idle_timeout_secs,
             anthropic_api_key: None,
@@ -498,6 +505,7 @@ impl LlmSettingsStore {
                 next.anthropic_upstream = validated.anthropic_upstream.clone();
                 next.google_upstream = validated.google_upstream.clone();
                 next.allowed_models = validated.allowed_models.clone();
+                next.role_models = validated.role_models.clone();
                 next.max_tokens_cap = validated.max_tokens_cap;
                 next.session_idle_timeout_secs = validated.session_idle_timeout_secs;
                 match &validated.anthropic_api_key {
@@ -604,6 +612,7 @@ impl LlmSettingsStore {
                 upstream: doc.anthropic_upstream.clone(),
                 google_upstream: doc.google_upstream.clone(),
                 allowed_models: doc.allowed_models.clone(),
+                role_models: doc.role_models.clone(),
                 max_tokens_cap: doc.max_tokens_cap,
                 session_idle_timeout_secs: doc.session_idle_timeout_secs,
             },
@@ -654,6 +663,7 @@ struct ValidatedUpdate {
     google_upstream: String,
     google_api_key: ApiKeyUpdate,
     allowed_models: Vec<String>,
+    role_models: SdlcRoleModels,
     max_tokens_cap: u64,
     session_idle_timeout_secs: u64,
 }
@@ -662,6 +672,7 @@ fn validate_update(req: &UpdateLlmSettingsRequest) -> Result<ValidatedUpdate> {
     let anthropic_upstream = validate_upstream(&req.anthropic_upstream, "Anthropic")?;
     let google_upstream = validate_upstream(&req.google_upstream, "Google")?;
     let allowed_models = validate_allowed_models(&req.allowed_models)?;
+    let role_models = validate_role_models(&req.role_models, &allowed_models)?;
     if req.max_tokens_cap == 0 || req.max_tokens_cap > MAX_TOKENS_CAP_LIMIT {
         return Err(LlmSettingsError::Invalid(format!(
             "max_tokens_cap must be between 1 and {MAX_TOKENS_CAP_LIMIT}"
@@ -683,9 +694,51 @@ fn validate_update(req: &UpdateLlmSettingsRequest) -> Result<ValidatedUpdate> {
         google_upstream,
         google_api_key,
         allowed_models,
+        role_models,
         max_tokens_cap: req.max_tokens_cap,
         session_idle_timeout_secs: req.session_idle_timeout_secs,
     })
+}
+
+fn model_matches_allowed(model: &str, allowed_models: &[String]) -> bool {
+    !model.is_empty()
+        && allowed_models.iter().any(|p| match p.strip_suffix('*') {
+            Some(prefix) => model.starts_with(prefix),
+            None => model == p,
+        })
+}
+
+fn validate_role_models(raw: &SdlcRoleModels, allowed_models: &[String]) -> Result<SdlcRoleModels> {
+    let mut out = SdlcRoleModels::default();
+    for (role, raw_model) in raw.iter() {
+        let model = raw_model.trim();
+        if model.is_empty() {
+            return Err(LlmSettingsError::Invalid(format!(
+                "governed model for SDLC role `{}` is required",
+                role.as_str()
+            )));
+        }
+        if model.chars().count() > MAX_MODEL_PATTERN_LEN || model.chars().any(char::is_whitespace) {
+            return Err(LlmSettingsError::Invalid(format!(
+                "governed model `{model}` for SDLC role `{}` is invalid",
+                role.as_str()
+            )));
+        }
+        if Vendor::of(model).is_none() {
+            return Err(LlmSettingsError::Invalid(format!(
+                "governed model `{model}` for SDLC role `{}` is not supported (use a `claude-*` or `gemini-*` model)",
+                role.as_str()
+            )));
+        }
+        if !model_matches_allowed(model, allowed_models) {
+            return Err(LlmSettingsError::Invalid(format!(
+                "governed model `{model}` for SDLC role `{}` is not permitted by allowed_models",
+                role.as_str()
+            )));
+        }
+        out.set_for(role, model.to_owned());
+    }
+    Ok(out)
 }
 
 fn validate_upstream(raw: &str, provider: &str) -> Result<String> {
@@ -795,6 +848,7 @@ mod tests {
             google_upstream: "https://generativelanguage.googleapis.com".into(),
             google_api_key: ApiKeyUpdate::Keep,
             allowed_models: vec!["claude-*".into(), "gemini-*".into()],
+            role_models: SdlcRoleModels::default(),
             max_tokens_cap: 64_000,
             session_idle_timeout_secs: 600,
         }

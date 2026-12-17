@@ -27,7 +27,7 @@ use valerie_types::{
 };
 
 use crate::client::Client;
-use crate::render::Printer;
+use crate::redact;
 
 const RECALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longest recalled note shown to the model, in characters.
@@ -116,9 +116,13 @@ pub struct Memory {
     stores: Vec<JoinHandle<()>>,
 }
 
-fn warn_once(warned: &AtomicBool, what: &str, e: &anyhow::Error) {
+fn warn_once(warned: &AtomicBool, what: &str, e: &anyhow::Error) -> Option<String> {
     if !warned.swap(true, Ordering::SeqCst) {
-        eprintln!("warning: project memory {what} failed, continuing without it: {e:#}");
+        Some(redact::scrub_secrets(&format!(
+            "warning: project memory {what} failed, continuing without it: {e:#}"
+        )))
+    } else {
+        None
     }
 }
 
@@ -142,34 +146,23 @@ impl Memory {
         })
     }
 
-    /// The prompt to send for `prompt`: with recalled notes in front when there are any.
-    pub async fn recall(&self, prompt: &str, printer: &Printer) -> String {
+    /// The prompt to send for `prompt`: returns `(sent_prompt, recalled_count, optional_warning)`.
+    pub async fn recall(&self, prompt: &str) -> (String, usize, Option<String>) {
         let hits =
             match tokio::time::timeout(RECALL_TIMEOUT, self.client.recall(self.run_id, prompt))
                 .await
             {
                 Ok(Ok(r)) => r.hits,
                 Ok(Err(e)) => {
-                    warn_once(&self.warned, "recall", &e);
-                    return prompt.to_owned();
+                    return (prompt.to_owned(), 0, warn_once(&self.warned, "recall", &e));
                 }
                 Err(_) => {
-                    warn_once(
-                        &self.warned,
-                        "recall",
-                        &anyhow::anyhow!("no answer in {}s", RECALL_TIMEOUT.as_secs()),
-                    );
-                    return prompt.to_owned();
+                    let e = anyhow::anyhow!("no answer in {}s", RECALL_TIMEOUT.as_secs());
+                    return (prompt.to_owned(), 0, warn_once(&self.warned, "recall", &e));
                 }
             };
         let (with, n) = with_memory(prompt, &hits);
-        if n > 0 {
-            printer.note(&format!(
-                "· {n} note{} from earlier sessions",
-                if n == 1 { "" } else { "s" }
-            ));
-        }
-        with
+        (with, n, None)
     }
 
     /// Stores a finished turn in the background.
@@ -183,8 +176,10 @@ impl Memory {
         };
         self.stores.retain(|h| !h.is_finished());
         self.stores.push(tokio::spawn(async move {
-            if let Err(e) = client.store_turn(run_id, &req).await {
-                warn_once(&warned, "saving a turn", &e);
+            if let Err(e) = client.store_turn(run_id, &req).await
+                && let Some(msg) = warn_once(&warned, "saving a turn", &e)
+            {
+                tracing::warn!("{msg}");
             }
         }));
     }

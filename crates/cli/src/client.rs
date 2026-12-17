@@ -337,42 +337,116 @@ impl Client {
         Ok(Self::ok(resp).await?.json().await?)
     }
 
-    /// Streams a run's events until the server sends `end`.
+    /// Streams a run's events until the server sends `end`, automatically reconnecting with
+    /// `Last-Event-ID` on transient drops and surfacing a one-time stall warning if silent.
     pub async fn follow(
         &self,
         id: RunId,
         mut on_event: impl FnMut(RunEvent),
     ) -> anyhow::Result<()> {
-        let resp = self
-            .req(reqwest::Method::GET, &format!("/api/runs/{id}/events"))
-            .header("accept", "text/event-stream")
-            .send()
-            .await?;
-        let mut body = Self::ok(resp).await?.bytes_stream();
-        let mut parser = SseParser::default();
-        while let Some(chunk) = body.next().await {
-            for frame in parser.push(&chunk?) {
-                match frame.event.as_deref() {
-                    Some("end") => return Ok(()),
-                    Some("run_event") => match serde_json::from_str::<RunEvent>(&frame.data) {
-                        Ok(ev) => on_event(ev),
-                        Err(e) => tracing::warn!(error = %e, "skipping unparsable event"),
-                    },
-                    _ => {}
+        const RECONNECT_DELAYS: [std::time::Duration; 3] = [
+            std::time::Duration::from_millis(500),
+            std::time::Duration::from_millis(1_500),
+            std::time::Duration::from_secs(3),
+        ];
+        const STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+
+        let mut last_id: Option<String> = None;
+        let mut attempts = 0usize;
+        let mut stall_warned = false;
+
+        loop {
+            let mut req = self
+                .req(reqwest::Method::GET, &format!("/api/runs/{id}/events"))
+                .header("accept", "text/event-stream");
+            if let Some(ref lid) = last_id {
+                req = req.header("last-event-id", lid);
+            }
+            let resp = match req.send().await {
+                Ok(r) => match Self::ok(r).await {
+                    Ok(ok) => ok,
+                    Err(e) => return Err(e),
+                },
+                Err(e) => {
+                    if let Some(delay) = RECONNECT_DELAYS.get(attempts) {
+                        attempts += 1;
+                        tokio::time::sleep(*delay).await;
+                        continue;
+                    }
+                    return Err(e.into());
+                }
+            };
+
+            let mut body = resp.bytes_stream();
+            let mut parser = SseParser::default();
+            let mut stream_err: Option<anyhow::Error> = None;
+
+            loop {
+                match tokio::time::timeout(STALL_TIMEOUT, body.next()).await {
+                    Ok(Some(Ok(chunk))) => {
+                        attempts = 0;
+                        stall_warned = false;
+                        for frame in parser.push(&chunk) {
+                            if let Some(fid) = frame.id {
+                                last_id = Some(fid);
+                            }
+                            match frame.event.as_deref() {
+                                Some("end") => return Ok(()),
+                                Some("run_event") => {
+                                    match serde_json::from_str::<RunEvent>(&frame.data) {
+                                        Ok(ev) => on_event(ev),
+                                        Err(e) => tracing::warn!(
+                                            error = %e,
+                                            "skipping unparsable event"
+                                        ),
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Ok(Some(Err(e))) => {
+                        stream_err = Some(e.into());
+                        break;
+                    }
+                    Ok(None) => {
+                        // Server closed connection before `end` event: reconnect if retries left.
+                        break;
+                    }
+                    Err(_) => {
+                        if !stall_warned {
+                            stall_warned = true;
+                            eprintln!(
+                                "warning: no events received from {} for {}s; still waiting…",
+                                self.base,
+                                STALL_TIMEOUT.as_secs()
+                            );
+                        }
+                    }
                 }
             }
+
+            if let Some(delay) = RECONNECT_DELAYS.get(attempts) {
+                attempts += 1;
+                tokio::time::sleep(*delay).await;
+                continue;
+            }
+            if let Some(err) = stream_err {
+                return Err(err);
+            }
+            return Ok(());
         }
-        Ok(())
     }
 }
 
 #[derive(Debug, Default, PartialEq)]
 struct Frame {
+    id: Option<String>,
     event: Option<String>,
     data: String,
 }
 
-/// Incremental `text/event-stream` parser (event + data fields; comments ignored).
+/// Incremental `text/event-stream` parser (`id` + `event` + `data` fields; comments ignored).
 #[derive(Default)]
 struct SseParser {
     buf: String,
@@ -388,7 +462,7 @@ impl SseParser {
             let line = line.trim_end_matches(['\n', '\r']);
             if line.is_empty() {
                 let frame = std::mem::take(&mut self.current);
-                if frame.event.is_some() || !frame.data.is_empty() {
+                if frame.event.is_some() || !frame.data.is_empty() || frame.id.is_some() {
                     frames.push(frame);
                 }
                 continue;
@@ -396,6 +470,7 @@ impl SseParser {
             let (field, value) = line.split_once(':').unwrap_or((line, ""));
             let value = value.strip_prefix(' ').unwrap_or(value);
             match field {
+                "id" => self.current.id = Some(value.to_owned()),
                 "event" => self.current.event = Some(value.to_owned()),
                 "data" => {
                     if !self.current.data.is_empty() {
@@ -415,7 +490,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_frames_across_chunks() {
+    fn parses_frames_with_ids_across_chunks() {
         let mut p = SseParser::default();
         assert!(p.push(b"id: 0\nevent: run_ev").is_empty());
         let frames = p.push(b"ent\ndata: {\"a\":1}\n\n: keep-alive\n\nevent: end\ndata: {}\n\n");
@@ -423,14 +498,90 @@ mod tests {
             frames,
             vec![
                 Frame {
+                    id: Some("0".into()),
                     event: Some("run_event".into()),
                     data: "{\"a\":1}".into()
                 },
                 Frame {
+                    id: None,
                     event: Some("end".into()),
                     data: "{}".into()
                 },
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn follow_reconnects_with_last_event_id_after_drop() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::http::HeaderMap;
+        use axum::routing::get;
+        use valerie_types::{AgentEvent, RunStatus};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen_last_id = Arc::new(std::sync::Mutex::new(None::<String>));
+        let run_id = RunId::new();
+
+        let app = axum::Router::new().route(
+            "/api/runs/{id}/events",
+            get({
+                let calls = calls.clone();
+                let seen_last_id = seen_last_id.clone();
+                move |headers: HeaderMap| {
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    let seen_last_id = seen_last_id.clone();
+                    async move {
+                        if let Some(lid) =
+                            headers.get("last-event-id").and_then(|v| v.to_str().ok())
+                        {
+                            *seen_last_id.lock().unwrap() = Some(lid.to_owned());
+                        }
+                        if n == 0 {
+                            let ev = RunEvent {
+                                run_id,
+                                seq: 0,
+                                ts: jiff::Timestamp::UNIX_EPOCH,
+                                event: AgentEvent::AssistantMessage {
+                                    text: "part 1".into(),
+                                },
+                            };
+                            format!(
+                                "id: 0\nevent: run_event\ndata: {}\n\n",
+                                serde_json::to_string(&ev).unwrap()
+                            )
+                        } else {
+                            let ev = RunEvent {
+                                run_id,
+                                seq: 1,
+                                ts: jiff::Timestamp::UNIX_EPOCH,
+                                event: AgentEvent::Status {
+                                    status: RunStatus::Succeeded,
+                                    error: None,
+                                },
+                            };
+                            format!(
+                                "id: 1\nevent: run_event\ndata: {}\n\nevent: end\ndata: {{}}\n\n",
+                                serde_json::to_string(&ev).unwrap()
+                            )
+                        }
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = Client::new(&base, None).unwrap();
+        let mut received = Vec::new();
+        client
+            .follow(run_id, |ev| received.push(ev.seq))
+            .await
+            .unwrap();
+        assert_eq!(received, vec![0, 1]);
+        assert_eq!(seen_last_id.lock().unwrap().as_deref(), Some("0"));
     }
 }

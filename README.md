@@ -584,15 +584,16 @@ just setup                    # .env and config/valerie.toml; then fill in .env:
 just install-rtk              # rtk next to the backend, for server-side runs (Apache-2.0 edition)
 just backend                  # in memory, http://127.0.0.1:8787
 just docker-backend-persist   # or persistent: everything on RustFS in Docker (config/valerie.toml)
-just users add you@example.com --name "Your Name"     # an account to sign in with
+just users add you@example.com --name "Your Name" --sdlc-role developer  # account + Core SDLC role
 just dashboard-build          # the backend serves it at /
 
 # Each developer
 just install-cli
-cd ~/my-project && valerie                          # signs in through the browser the first time
-valerie --model gemini-3.5-flash-lite               # any allowed claude-* or gemini-* model
-valerie doctor                                      # backend, sign-in, provider keys
-valerie runs list | valerie runs follow <id> | valerie usage
+cd ~/my-project && valerie                          # interactive TUI; model governed by dashboard per user's Core SDLC role
+valerie doctor                                      # backend, sign-in, SDLC role, governed model, provider keys
+valerie doctor --json                               # machine-readable diagnostics (`--local` skips network)
+valerie runs list --json | valerie runs follow <id> | valerie usage --json
+valerie config show | valerie trust list | valerie completions zsh
 valerie logout
 
 # LoCoMo benchmark
@@ -602,14 +603,20 @@ just locomo --model anthropic/claude-haiku-5-5 --samples conv-26 --limit 10   # 
 just locomo --model google/gemini-3.8-flash --context full   # whole conversation in the prompt
 ```
 
-If valerie can't reach the backend, sign in or open the session, it doesn't exit. It shows why at a
-`setup>` prompt: `/backend <url>` and `/model <id>` change those settings (and save them to
-`config.toml`), `/token <token>` or `/login` change the sign-in, `/doctor` checks the backend,
-`/status` shows what it's using, and Enter tries again.
+If valerie can't reach the backend, sign in or open the session, it doesn't exit. It stays in the
+interactive TUI setup flow: `/backend <url>` updates the backend URL (saved atomically to
+`config.toml`), `/token` (masked input) or `/login` change the sign-in, `/doctor` runs live
+diagnostics, `/status` shows your current configuration, and Enter retries. Models are governed
+centrally by admins per Core SDLC Role (`architect`, `developer`, `reviewer`, `security`, `qa`,
+`devops`) in the dashboard's **LLM Provider** and **Users** pages, so the CLI cannot override the
+model or role.
 
-Inside a session, `/help` lists the commands, Ctrl-C cancels the running request, and `/exit` or
-Ctrl-D ends the session. The CLI's settings (`backend_url`, `model`, `max_turns`) can go in
-`~/.config/valerie/config.toml`; flags and `VALERIE_BACKEND_URL` override them.
+Inside a session, `/` opens the interactive command palette (`/help`, `/status`, `/verbose`,
+`/clear`, `/new`, `/doctor`, `/edit`, `/mouse`, `/exit`), Ctrl-C cancels the running request,
+PgUp/PgDn or the mouse wheel scroll the transcript while a turn streams, and `/exit` or Ctrl-D
+ends the session. The CLI's settings (`backend_url`, `max_turns`) can go in
+`~/.config/valerie/config.toml` (managed with `valerie config show|get|set`); flags and
+`VALERIE_BACKEND_URL` override them.
 
 `just` with no arguments lists every recipe. Without `just`, the plain commands are in the
 `justfile`.

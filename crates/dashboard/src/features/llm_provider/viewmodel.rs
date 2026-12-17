@@ -6,7 +6,10 @@
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use valerie_types::{LlmSettingsResponse, LlmStatus, LlmStoredKeyState, UpdateLlmSettingsRequest};
+use valerie_types::{
+    LlmSettingsResponse, LlmStatus, LlmStoredKeyState, SdlcRole, SdlcRoleModels,
+    UpdateLlmSettingsRequest,
+};
 
 use super::model;
 use crate::features::auth::viewmodel::AuthSession;
@@ -32,6 +35,7 @@ pub struct LlmProviderViewModel {
     google_key_input: RwSignal<String>,
     clear_google_key: RwSignal<bool>,
     allowed_models_text: RwSignal<String>,
+    role_models: RwSignal<SdlcRoleModels>,
     max_tokens_cap_text: RwSignal<String>,
     session_idle_timeout_text: RwSignal<String>,
     gate: StoredValue<RequestGate>,
@@ -74,6 +78,7 @@ impl LlmProviderViewModel {
             google_key_input: RwSignal::new(String::new()),
             clear_google_key: RwSignal::new(false),
             allowed_models_text: RwSignal::new(String::new()),
+            role_models: RwSignal::new(SdlcRoleModels::default()),
             max_tokens_cap_text: RwSignal::new(String::new()),
             session_idle_timeout_text: RwSignal::new(String::new()),
             gate: StoredValue::new(RequestGate::default()),
@@ -186,6 +191,14 @@ impl LlmProviderViewModel {
         self.allowed_models_text.set(value);
     }
 
+    pub fn role_models(&self) -> ReadSignal<SdlcRoleModels> {
+        self.role_models.read_only()
+    }
+
+    pub fn set_role_model(&self, role: SdlcRole, value: String) {
+        self.role_models.update(|m| m.set_for(role, value));
+    }
+
     pub fn max_tokens_cap_text(&self) -> ReadSignal<String> {
         self.max_tokens_cap_text.read_only()
     }
@@ -249,6 +262,7 @@ impl LlmProviderViewModel {
                     || vm.clear_google_key.get()
                     || model::parse_allowed_models(&vm.allowed_models_text.get())
                         != s.allowed_models
+                    || vm.role_models.get() != s.role_models
                     || vm.max_tokens_cap_text.get().trim() != s.max_tokens_cap.to_string()
                     || vm.session_idle_timeout_text.get().trim()
                         != s.session_idle_timeout_secs.to_string()
@@ -281,6 +295,7 @@ impl LlmProviderViewModel {
         self.clear_google_key.set(false);
         self.allowed_models_text
             .set(model::format_allowed_models(&data.allowed_models));
+        self.role_models.set(data.role_models.clone());
         self.max_tokens_cap_text
             .set(data.max_tokens_cap.to_string());
         self.session_idle_timeout_text
@@ -376,6 +391,7 @@ impl LlmProviderViewModel {
             &self.google_key_input.get_untracked(),
             self.clear_google_key.get_untracked(),
             &self.allowed_models_text.get_untracked(),
+            &self.role_models.get_untracked(),
             &self.max_tokens_cap_text.get_untracked(),
             &self.session_idle_timeout_text.get_untracked(),
             encryption_configured,
@@ -532,6 +548,7 @@ mod tests {
                 env_key_configured: true,
             },
             allowed_models: vec!["claude-*".into(), "gemini-*".into()],
+            role_models: SdlcRoleModels::default(),
             max_tokens_cap: 64_000,
             session_idle_timeout_secs: 600,
             encryption_configured,

@@ -1,71 +1,47 @@
 // Copyright 2026 Randi Apriansyah
 // SPDX-License-Identifier: Apache-2.0
 
-//! Getting an interactive session to the backend without ever giving up on it. When reaching
-//! the backend, signing in or opening the session fails (or Ctrl-C cancels it), valerie stays on
-//! its screen and shows why at a `setup>` prompt. `/backend`, `/token`, `/login` and `/model`
-//! change what the next try uses (the backend and the model are saved to `config.toml`), and
-//! Enter tries again. Only `/exit`, Ctrl-D or a SIGHUP/SIGTERM leave.
+//! Connection & sign-in state for interactive sessions.
+//!
+//! When reaching the backend, signing in, or opening the session fails (or Ctrl-C cancels it),
+//! the TUI switches into `Setup` mode and reports the failure + hint without ever exiting. Model
+//! selection is governed exclusively by the dashboard per Core SDLC Role, so `Setup` manages only
+//! the backend URL and credential.
 
 use std::path::PathBuf;
 
 use anyhow::anyhow;
-use tokio_util::sync::CancellationToken;
-use valerie_core::Vendor;
 
 use crate::client::Client;
-use crate::complete::Mode;
 use crate::config;
 use crate::login::{self, Credentials, TokenSource};
-use crate::render::{Printer, say};
-use crate::session::{Lines, Read};
-
-const HELP: &str = "\
-valerie isn't connected yet. These change what the next try uses:
-  /backend <url>  the valerie backend to use (saved to config.toml)
-  /token <token>  a backend token for this session (not saved)
-  /login          sign in through the browser
-  /model <id>     the model for the session (saved to config.toml)
-  /status         what valerie is using now
-  /doctor         check the backend, the sign-in and the model gateway
-  Enter, /retry   try again
-  /exit, /quit    leave valerie (Ctrl-D works too)";
+use crate::redact;
 
 /// Where the session's first try starts from.
 pub struct Start {
     pub backend: String,
     /// `--token` / `VALERIE_API_TOKEN`.
     pub token: Option<String>,
-    pub model: String,
     pub config_dir: Option<PathBuf>,
-    pub pinned: Pinned,
+    pub backend_pinned: bool,
 }
 
-/// Settings a flag or env var gives. Those win over `config.toml` at every start, so a value
-/// the prompt saves only applies once they are gone.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Pinned {
-    pub backend: bool,
-    pub model: bool,
-}
-
-/// A token that wins over any sign-in.
+/// A token that wins over any saved browser sign-in.
 struct Token {
     value: String,
     from: &'static str,
 }
 
-/// What valerie connects with. The setup prompt changes it between tries.
+/// What valerie connects with. Setup commands mutate this between tries.
 pub struct Setup {
-    backend: String,
-    pub model: String,
+    pub backend: String,
     token: Option<Token>,
-    /// This run's browser sign-in (backend base URL, token). It lasts for the run even when
+    /// This run's browser sign-in `(backend_base_url, token)`. Lasts for the run even when
     /// it couldn't be saved.
     signed_in: Option<(String, String)>,
     creds: Option<Credentials>,
     config_dir: Option<PathBuf>,
-    pinned: Pinned,
+    backend_pinned: bool,
 }
 
 /// Which step a try failed at, for the hint shown with it.
@@ -89,94 +65,10 @@ impl Failure {
     }
 }
 
-/// A line typed at the setup prompt.
-#[derive(Debug, PartialEq, Eq)]
-enum Command {
-    Retry,
-    Backend(Option<String>),
-    Token(Option<String>),
-    Login,
-    Model(Option<String>),
-    Status,
-    Doctor,
-    Help,
-    Exit,
-    Unknown(String),
-    /// A request for the agent, which can't run yet.
-    Prompt,
-}
-
-fn parse(line: &str) -> Command {
-    let line = line.trim();
-    if line.is_empty() {
-        return Command::Retry;
-    }
-    let Some(rest) = line.strip_prefix('/') else {
-        return Command::Prompt;
-    };
-    let (name, arg) = match rest.split_once(char::is_whitespace) {
-        Some((name, arg)) => (name, Some(arg.trim().to_owned()).filter(|a| !a.is_empty())),
-        None => (rest, None),
-    };
-    match name {
-        "retry" | "connect" => Command::Retry,
-        "backend" => Command::Backend(arg),
-        "token" => Command::Token(arg),
-        "login" => Command::Login,
-        "model" => Command::Model(arg),
-        "status" => Command::Status,
-        "doctor" => Command::Doctor,
-        "help" | "?" => Command::Help,
-        "exit" | "quit" => Command::Exit,
-        // A path such as `/etc/hosts …` is a request, not a command.
-        name if name.contains('/') => Command::Prompt,
-        name => Command::Unknown(format!("/{name}")),
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn is_known_command(line: &str) -> bool {
-    !matches!(parse(line), Command::Unknown(_) | Command::Prompt)
-}
-
-/// A backend URL as typed at the prompt. `host:port` means `http://host:port`; no trailing slash.
-fn backend_url(input: &str) -> Result<String, String> {
-    let input = input.trim();
-    let full = if input.contains("://") {
-        input.to_owned()
-    } else {
-        format!("http://{input}")
-    };
-    match reqwest::Url::parse(&full) {
-        Ok(url) if matches!(url.scheme(), "http" | "https") && url.host_str().is_some() => {
-            Ok(full.trim_end_matches('/').to_owned())
-        }
-        _ => Err(format!(
-            "{input} isn't a backend URL; for example /backend http://127.0.0.1:8787"
-        )),
-    }
-}
-
-/// Runs `attempt` until it ends or Ctrl-C cancels it. `None` when a SIGHUP/SIGTERM arrives
-/// first.
-pub async fn interruptible<T>(
-    attempt: impl Future<Output = Result<T, Failure>>,
-    shutdown: &CancellationToken,
-) -> Option<Result<T, Failure>> {
-    tokio::select! {
-        result = attempt => Some(result),
-        _ = tokio::signal::ctrl_c() => {
-            Some(Err(Failure::new(Stage::Cancelled, anyhow!("cancelled (Ctrl-C)"))))
-        }
-        () = shutdown.cancelled() => None,
-    }
-}
-
 impl Setup {
     pub fn new(start: Start) -> Self {
         Self {
             backend: start.backend,
-            model: start.model,
             token: start.token.map(|value| Token {
                 value,
                 from: "--token / VALERIE_API_TOKEN",
@@ -184,20 +76,23 @@ impl Setup {
             signed_in: None,
             creds: start.config_dir.as_deref().map(Credentials::new),
             config_dir: start.config_dir,
-            pinned: start.pinned,
+            backend_pinned: start.backend_pinned,
         }
     }
 
-    /// Reaches the backend and makes sure it takes this client: signs in through the browser
-    /// when there's no token, or when a saved one has expired or been revoked. A backend with
-    /// auth off needs no sign-in.
-    pub async fn connect(&mut self) -> Result<Client, Failure> {
+    /// Reaches the backend and validates or obtains a token (browser sign-in when needed).
+    /// Calls `on_url` if a browser login URL is generated so the TUI can display it.
+    pub async fn connect_notifying(
+        &mut self,
+        on_url: impl FnOnce(&str),
+    ) -> Result<(Client, Vec<String>), Failure> {
+        let mut notes = Vec::new();
         let client = self.reach().await?;
         let (token, source) = self.token_for(client.base());
         let client = client.with_token(token);
         let me = client.me().await;
         if me.map_err(|e| Failure::new(Stage::Connect, e))?.is_some() {
-            return Ok(client);
+            return Ok((client, notes));
         }
         match (source, &self.token) {
             (TokenSource::Explicit, Some(t)) => {
@@ -207,32 +102,73 @@ impl Setup {
                 ));
             }
             (TokenSource::Stored, _) => {
-                self.forget(client.base());
-                say("Your sign-in has expired or was revoked.");
+                if let Some(warn) = self.forget(client.base()) {
+                    notes.push(warn);
+                }
+                notes.push("Your sign-in has expired or was revoked.".to_owned());
             }
             _ => {}
         }
-        self.sign_in(&client).await
+        let signed = self.sign_in_notifying(&client, on_url).await?;
+        Ok((signed, notes))
     }
 
-    /// A client for the current backend, once it answers its health check.
-    async fn reach(&self) -> Result<Client, Failure> {
+    #[cfg(test)]
+    pub async fn connect(&mut self) -> Result<(Client, Vec<String>), Failure> {
+        self.connect_notifying(|_| {}).await
+    }
+
+    /// Builds a client for the current backend and verifies `/healthz`.
+    pub async fn reach(&self) -> Result<Client, Failure> {
         let connect = |e| Failure::new(Stage::Connect, e);
         let client = Client::new(&self.backend, None).map_err(connect)?;
         client.health().await.map_err(connect)?;
         Ok(client)
     }
 
-    async fn sign_in(&mut self, client: &Client) -> Result<Client, Failure> {
-        let cred = login::sign_in(client, self.creds.as_ref())
+    /// Performs browser login and caches the token for this run.
+    pub async fn sign_in_notifying(
+        &mut self,
+        client: &Client,
+        on_url: impl FnOnce(&str),
+    ) -> Result<Client, Failure> {
+        let cred = login::sign_in_notifying(client, self.creds.as_ref(), on_url)
             .await
             .map_err(|e| Failure::new(Stage::SignIn, e))?;
         self.signed_in = Some((client.base().to_owned(), cred.token.clone()));
         Ok(client.with_token(Some(cred.token)))
     }
 
+    /// Clears any explicit `--token` / `/token` so a browser login takes effect.
+    pub fn clear_explicit_token(&mut self) -> Option<&'static str> {
+        self.token.take().map(|t| t.from)
+    }
+
+    /// Sets a session-only bearer token (never saved to disk or history).
+    pub fn set_session_token(&mut self, value: String) {
+        self.token = Some(Token {
+            value,
+            from: "/token",
+        });
+    }
+
+    /// Validates, applies, and persists `backend_url` to `config.toml`. Returns a user-facing
+    /// confirmation/warning line on success.
+    pub fn set_backend(&mut self, input: &str) -> Result<String, String> {
+        let url = config::validate_backend_url(input)?;
+        self.backend = url;
+        Ok(self.save_backend())
+    }
+
+    /// Builds a client with the current token for running `/doctor` from `Setup` mode.
+    pub fn client_for_doctor(&self) -> anyhow::Result<Client> {
+        let client = Client::new(&self.backend, None)?;
+        let (tok, _) = self.token_for(client.base());
+        Ok(client.with_token(tok))
+    }
+
     /// A given token, else this run's sign-in, else the saved one for `base`.
-    fn token_for(&self, base: &str) -> (Option<String>, TokenSource) {
+    pub fn token_for(&self, base: &str) -> (Option<String>, TokenSource) {
         if let Some(t) = &self.token {
             return (Some(t.value.clone()), TokenSource::Explicit);
         }
@@ -247,123 +183,24 @@ impl Setup {
         }
     }
 
-    fn forget(&mut self, base: &str) {
+    fn forget(&mut self, base: &str) -> Option<String> {
         if self.signed_in.as_ref().is_some_and(|(b, _)| b == base) {
             self.signed_in = None;
         }
         if let Some(creds) = &self.creds
             && let Err(e) = creds.remove(base)
         {
-            say(format!("warning: couldn't forget the saved sign-in: {e:#}"));
+            return Some(format!("warning: couldn't forget the saved sign-in: {e:#}"));
         }
+        None
     }
 
-    /// Shows why the last try failed, then takes setup commands until one calls for another
-    /// try (`true`) or the user leaves (`false`, also on SIGHUP/SIGTERM).
-    pub async fn prompt(
-        &mut self,
-        failure: &Failure,
-        lines: &mut Lines,
-        printer: &Printer,
-        shutdown: &CancellationToken,
-    ) -> anyhow::Result<bool> {
-        self.report(failure, printer);
-        printer.note("Enter tries again · /help lists the setup commands · /exit leaves");
-        loop {
-            let line = match lines.read("setup> ", Mode::Setup, shutdown).await? {
-                Read::Line(line) => line,
-                Read::Interrupted => continue,
-                Read::Eof | Read::Shutdown => return Ok(false),
-                Read::Broken(e) => {
-                    printer.error(&format!("terminal error: {e}"));
-                    return Ok(false);
-                }
-            };
-            match parse(&line) {
-                Command::Retry => return Ok(true),
-                Command::Exit => return Ok(false),
-                Command::Help => say(HELP),
-                Command::Status => self.status(),
-                Command::Backend(None) => say(format!("backend: {}", self.backend)),
-                Command::Backend(Some(input)) => match backend_url(&input) {
-                    Ok(url) => {
-                        self.backend = url;
-                        self.save(
-                            "backend_url",
-                            &self.backend,
-                            self.pinned
-                                .backend
-                                .then_some("--backend / VALERIE_BACKEND_URL"),
-                        );
-                        return Ok(true);
-                    }
-                    Err(e) => printer.error(&e),
-                },
-                Command::Token(None) => say(format!("sign-in: {}", self.sign_in_status())),
-                Command::Token(Some(value)) => {
-                    self.token = Some(Token {
-                        value,
-                        from: "/token",
-                    });
-                    return Ok(true);
-                }
-                Command::Model(None) => say(format!("model: {}", self.model)),
-                Command::Model(Some(model)) => {
-                    if Vendor::of(&model).is_none() {
-                        printer.error(&format!(
-                            "{model} isn't a model valerie can run: use a claude-* or gemini-* id"
-                        ));
-                        continue;
-                    }
-                    self.model = model;
-                    self.save("model", &self.model, self.pinned.model.then_some("--model"));
-                    return Ok(true);
-                }
-                Command::Login => {
-                    // A browser sign-in replaces any token given before.
-                    if let Some(t) = self.token.take() {
-                        printer.note(&format!("no longer using the token from {}", t.from));
-                    }
-                    let attempt = async {
-                        let client = self.reach().await?;
-                        self.sign_in(&client).await
-                    };
-                    match interruptible(attempt, shutdown).await {
-                        Some(Ok(_)) => return Ok(true),
-                        Some(Err(f)) => self.report(&f, printer),
-                        None => return Ok(false),
-                    }
-                }
-                Command::Doctor => {
-                    let client = match Client::new(&self.backend, None) {
-                        Ok(c) => c,
-                        Err(e) => {
-                            printer.error(&format!("{e:#}"));
-                            continue;
-                        }
-                    };
-                    let client = client.with_token(self.token_for(client.base()).0);
-                    tokio::select! {
-                        _ = crate::doctor(&client) => {}
-                        _ = tokio::signal::ctrl_c() => say("(cancelled)"),
-                        () = shutdown.cancelled() => return Ok(false),
-                    }
-                }
-                Command::Prompt => printer.note(
-                    "valerie isn't connected yet, so that wasn't sent. Fix the connection first \
-                     (/help lists the setup commands).",
-                ),
-                Command::Unknown(cmd) => say(format!("unknown command {cmd}; /help lists them")),
-            }
-        }
+    pub fn format_failure(&self, failure: &Failure) -> (String, String) {
+        let err = redact::scrub_secrets(&format!("{:#}", failure.error));
+        (err, self.hint(failure.stage))
     }
 
-    fn report(&self, failure: &Failure, printer: &Printer) {
-        printer.error(&format!("{:#}", failure.error));
-        printer.note(&self.hint(failure.stage));
-    }
-
-    fn hint(&self, stage: Stage) -> String {
+    pub fn hint(&self, stage: Stage) -> String {
         match stage {
             Stage::Connect => format!(
                 "Is valerie-backend running at {}? Start it (`just backend`), or use another one: \
@@ -371,55 +208,62 @@ impl Setup {
                 self.backend
             ),
             Stage::SignIn if self.token.is_some() => {
-                "Use another token (/token <token>) or sign in through the browser (/login).".into()
+                "Use another token (/token for masked input) or sign in through the browser (/login)."
+                    .into()
             }
-            Stage::SignIn => "Enter signs in again; /token <token> uses a token instead.".into(),
-            Stage::Open => format!(
-                "The backend didn't open a session for {}. /model <id> picks another model; \
-                 /doctor checks the backend.",
-                self.model
-            ),
+            Stage::SignIn => {
+                "Enter signs in again; /token lets you enter a bearer token instead.".into()
+            }
+            Stage::Open => {
+                "The backend didn't open a session (models are governed by the dashboard per Core SDLC Role). \
+                 Run /doctor to inspect provider keys and governed models."
+                    .into()
+            }
             Stage::Cancelled => "Nothing was changed.".into(),
         }
     }
 
-    fn save(&self, key: &str, value: &str, pinned_by: Option<&str>) {
+    fn save_backend(&self) -> String {
         let Some(dir) = &self.config_dir else {
-            say(format!(
-                "{key} is set for this session; set HOME or XDG_CONFIG_HOME to keep it"
-            ));
-            return;
+            return "backend_url is set for this session; set HOME or XDG_CONFIG_HOME to keep it"
+                .to_owned();
         };
-        match config::save(dir, key, value) {
+        match config::save(dir, "backend_url", &self.backend) {
             Ok(path) => {
-                let mut note = format!("saved {key} = {value:?} to {}", path.display());
-                if let Some(flag) = pinned_by {
-                    note.push_str(&format!(
-                        " ({flag} is set and still wins at the next start)"
-                    ));
+                let mut note = format!(
+                    "saved backend_url = {:?} to {}",
+                    self.backend,
+                    path.display()
+                );
+                if self.backend_pinned {
+                    note.push_str(
+                        " (--backend / VALERIE_BACKEND_URL is set and still wins at the next start)",
+                    );
                 }
-                say(note);
+                note
             }
-            Err(e) => say(format!(
-                "warning: {key} is set for this session but wasn't saved: {e:#}"
-            )),
+            Err(e) => {
+                format!("warning: backend_url is set for this session but wasn't saved: {e:#}")
+            }
         }
     }
 
-    fn status(&self) {
-        say(format!("backend  {}", self.backend));
-        say(format!("sign-in  {}", self.sign_in_status()));
-        say(format!("model    {}", self.model));
-        say(format!(
-            "config   {}",
-            self.config_dir.as_deref().map_or_else(
-                || "none (set HOME or XDG_CONFIG_HOME)".to_owned(),
-                |d| d.join("config.toml").display().to_string()
-            )
-        ));
+    pub fn status_lines(&self) -> Vec<String> {
+        vec![
+            format!("backend  {}", self.backend),
+            format!("sign-in  {}", self.sign_in_status()),
+            "model    governed by dashboard (Core SDLC Role)".to_owned(),
+            format!(
+                "config   {}",
+                self.config_dir.as_deref().map_or_else(
+                    || "none (set HOME or XDG_CONFIG_HOME)".to_owned(),
+                    |d| d.join("config.toml").display().to_string()
+                )
+            ),
+        ]
     }
 
-    fn sign_in_status(&self) -> String {
+    pub fn sign_in_status(&self) -> String {
         let base = self.backend.trim_end_matches('/');
         if let Some(t) = &self.token {
             return format!("the token from {}", t.from);
@@ -446,47 +290,9 @@ mod tests {
         Setup::new(Start {
             backend: backend.into(),
             token: token.map(Into::into),
-            model: "claude-opus-5-5".into(),
             config_dir,
-            pinned: Pinned::default(),
+            backend_pinned: false,
         })
-    }
-
-    #[test]
-    fn parses_setup_lines() {
-        assert_eq!(parse(""), Command::Retry);
-        assert_eq!(parse(" /retry "), Command::Retry);
-        assert_eq!(
-            parse("/backend  http://h:1 "),
-            Command::Backend(Some("http://h:1".into()))
-        );
-        assert_eq!(parse("/backend"), Command::Backend(None));
-        assert_eq!(parse("/token vlr_x"), Command::Token(Some("vlr_x".into())));
-        assert_eq!(parse("/model "), Command::Model(None));
-        assert_eq!(parse("/login"), Command::Login);
-        assert_eq!(parse("/quit"), Command::Exit);
-        assert_eq!(parse("/nope"), Command::Unknown("/nope".into()));
-        assert_eq!(parse("what's in here?"), Command::Prompt);
-        assert_eq!(parse("/etc/hosts has a typo"), Command::Prompt);
-    }
-
-    #[test]
-    fn reads_backend_urls() {
-        assert_eq!(
-            backend_url("http://127.0.0.1:8787/").as_deref(),
-            Ok("http://127.0.0.1:8787")
-        );
-        assert_eq!(
-            backend_url("localhost:8787").as_deref(),
-            Ok("http://localhost:8787")
-        );
-        assert_eq!(
-            backend_url("https://valerie.example.com").as_deref(),
-            Ok("https://valerie.example.com")
-        );
-        assert!(backend_url("ftp://h").is_err());
-        assert!(backend_url("http://").is_err());
-        assert!(backend_url("not a url").is_err());
     }
 
     #[test]

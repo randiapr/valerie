@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::fs;
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct File {
     #[serde(default)]
@@ -31,21 +33,50 @@ impl TrustStore {
         Self { path, file }
     }
 
+    /// All currently trusted canonical folder paths.
+    pub fn list(&self) -> &[PathBuf] {
+        &self.file.trusted
+    }
+
     /// Whether `dir` (canonical) is a trusted folder or inside one.
     pub fn is_trusted(&self, dir: &Path) -> bool {
         self.file.trusted.iter().any(|t| dir.starts_with(t))
     }
 
-    /// Adds `dir` (canonical) and saves.
+    /// Adds `dir` (canonical) and saves atomically.
     pub fn trust(&mut self, dir: &Path) -> io::Result<()> {
         if !self.is_trusted(dir) {
             self.file.trusted.push(dir.to_owned());
         }
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
+        self.save()
+    }
+
+    /// Revokes trust for `dir` (canonical). Removes exact entries and any ancestor entries that
+    /// granted trust to `dir`? Only removes exact match to avoid silently untrusting unrelated
+    /// siblings; returns `true` when an entry was removed.
+    pub fn revoke(&mut self, dir: &Path) -> io::Result<bool> {
+        let before = self.file.trusted.len();
+        self.file.trusted.retain(|t| t != dir);
+        let removed = self.file.trusted.len() != before;
+        if removed {
+            self.save()?;
         }
+        Ok(removed)
+    }
+
+    /// Revokes every trusted folder and returns how many entries were removed.
+    pub fn revoke_all(&mut self) -> io::Result<usize> {
+        let n = self.file.trusted.len();
+        if n > 0 {
+            self.file.trusted.clear();
+            self.save()?;
+        }
+        Ok(n)
+    }
+
+    fn save(&self) -> io::Result<()> {
         let json = serde_json::to_vec_pretty(&self.file).map_err(io::Error::other)?;
-        std::fs::write(&self.path, json)
+        fs::write_atomic(&self.path, &json, false).map_err(io::Error::other)
     }
 }
 
@@ -54,7 +85,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn trusts_a_folder_and_what_is_under_it() {
+    fn trusts_lists_and_revokes_folders() {
         let home = tempfile::tempdir().unwrap();
         let root = home.path().canonicalize().unwrap();
         let project = root.join("project");
@@ -66,12 +97,17 @@ mod tests {
         assert!(!store.is_trusted(&project));
         store.trust(&project).unwrap();
 
-        let store = TrustStore::load(store_path);
+        let mut store = TrustStore::load(store_path.clone());
+        assert_eq!(store.list(), std::slice::from_ref(&project));
         assert!(store.is_trusted(&project));
         assert!(store.is_trusted(&project.join("src")));
         // A sibling that only shares a name prefix is not inside it.
         assert!(!store.is_trusted(&root.join("project-other")));
         assert!(!store.is_trusted(&root));
+
+        assert!(store.revoke(&project).unwrap());
+        assert!(!store.revoke(&project).unwrap());
+        assert!(!TrustStore::load(store_path).is_trusted(&project));
     }
 
     #[cfg(unix)]

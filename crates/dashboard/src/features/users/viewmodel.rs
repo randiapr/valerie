@@ -7,8 +7,8 @@
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use valerie_types::{
-    CreateUserRequest, ResetUserPasswordRequest, RevokeTokensResponse, Role, UpdateUserRequest,
-    UserSummary,
+    CreateUserRequest, ResetUserPasswordRequest, RevokeTokensResponse, Role, SdlcRole,
+    UpdateUserRequest, UserSummary,
 };
 
 use super::model;
@@ -24,6 +24,7 @@ pub struct UserRowItem {
     pub email: String,
     pub name: String,
     pub role: Role,
+    pub sdlc_role: SdlcRole,
     pub disabled: bool,
     pub created_label: String,
     pub is_self: bool,
@@ -35,6 +36,7 @@ impl UserRowItem {
             email: user.email.clone(),
             name: user.name.clone(),
             role: user.role,
+            sdlc_role: user.sdlc_role,
             disabled: user.disabled,
             created_label: age_from(user.created_at, now_ms),
             is_self: current_email.is_some_and(|e| e.eq_ignore_ascii_case(&user.email)),
@@ -89,6 +91,7 @@ pub struct UsersViewModel {
     form_email: RwSignal<String>,
     form_name: RwSignal<String>,
     form_role: RwSignal<Role>,
+    form_sdlc_role: RwSignal<SdlcRole>,
     form_password: RwSignal<String>,
     form_confirm_password: RwSignal<String>,
     form_busy: RwSignal<bool>,
@@ -126,6 +129,7 @@ impl UsersViewModel {
             form_email: RwSignal::new(String::new()),
             form_name: RwSignal::new(String::new()),
             form_role: RwSignal::new(Role::Member),
+            form_sdlc_role: RwSignal::new(SdlcRole::Developer),
             form_password: RwSignal::new(String::new()),
             form_confirm_password: RwSignal::new(String::new()),
             form_busy: RwSignal::new(false),
@@ -187,6 +191,14 @@ impl UsersViewModel {
         self.form_role.set(role);
     }
 
+    pub fn form_sdlc_role(&self) -> ReadSignal<SdlcRole> {
+        self.form_sdlc_role.read_only()
+    }
+
+    pub fn set_form_sdlc_role(&self, role: SdlcRole) {
+        self.form_sdlc_role.set(role);
+    }
+
     pub fn form_password(&self) -> ReadSignal<String> {
         self.form_password.read_only()
     }
@@ -231,6 +243,7 @@ impl UsersViewModel {
                             || u.email.to_ascii_lowercase().contains(&q)
                             || u.name.to_ascii_lowercase().contains(&q)
                             || u.role.as_str().contains(&q)
+                            || u.sdlc_role.as_str().contains(&q)
                     })
                     .map(|u| UserRowItem::from_summary(u, current_email.as_deref(), now_ms))
                     .collect()
@@ -286,6 +299,7 @@ impl UsersViewModel {
         self.form_email.set(String::new());
         self.form_name.set(String::new());
         self.form_role.set(Role::Member);
+        self.form_sdlc_role.set(SdlcRole::Developer);
         self.form_password.set(String::new());
         self.form_confirm_password.set(String::new());
         self.form_error.set(None);
@@ -302,6 +316,7 @@ impl UsersViewModel {
         self.form_email.set(item.email.clone());
         self.form_name.set(item.name.clone());
         self.form_role.set(item.role);
+        self.form_sdlc_role.set(item.sdlc_role);
         self.modal.set(Some(UsersModal::Edit {
             email: item.email.clone(),
             is_self: item.is_self,
@@ -334,6 +349,7 @@ impl UsersViewModel {
             &self.form_password.get_untracked(),
             &self.form_confirm_password.get_untracked(),
             self.form_role.get_untracked(),
+            self.form_sdlc_role.get_untracked(),
         ) {
             Ok(req) => {
                 self.form_busy.set(true);
@@ -396,6 +412,7 @@ impl UsersViewModel {
             return None;
         }
         let role = (!is_self).then(|| self.form_role.get_untracked());
+        let sdlc_role = Some(self.form_sdlc_role.get_untracked());
         self.form_busy.set(true);
         self.form_error.set(None);
         Some((
@@ -403,6 +420,7 @@ impl UsersViewModel {
             UpdateUserRequest {
                 name: Some(name),
                 role,
+                sdlc_role,
                 disabled: None,
             },
         ))
@@ -631,6 +649,7 @@ mod tests {
             email: email.into(),
             name: name.into(),
             role,
+            sdlc_role: SdlcRole::Developer,
             disabled,
             created_at: ts,
         }
@@ -706,10 +725,12 @@ mod tests {
             vm.set_form_name("Bob".into());
             vm.set_form_email("bob@example.com".into());
             vm.set_form_role(Role::Head);
+            vm.set_form_sdlc_role(SdlcRole::Security);
             vm.set_form_password("very long password!".into());
             vm.set_form_confirm_password("very long password!".into());
             let req = vm.begin_add_user().unwrap();
             assert_eq!(req.role, Role::Head);
+            assert_eq!(req.sdlc_role, SdlcRole::Security);
             assert!(vm.begin_add_user().is_none(), "double submit rejected");
 
             vm.finish_add_user(Ok(sample_user("bob@example.com", "Bob", Role::Head, false)));

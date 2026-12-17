@@ -244,8 +244,7 @@ async fn open_session(app: &Router) -> String {
         api(
             "POST",
             "/api/sessions",
-            serde_json::json!({"model": "claude-opus-5-5", "workspace": "proj",
-                               "project": "github.com/org/repo"}),
+            serde_json::json!({"workspace": "proj", "project": "github.com/org/repo"}),
         ),
     )
     .await;
@@ -446,15 +445,7 @@ async fn upstream_errors_are_relayed_for_client_retries() {
 #[tokio::test]
 async fn without_a_provider_key_sessions_are_refused_up_front() {
     let (app, up, _dir) = app(None).await;
-    let (status, _, body) = send(
-        &app,
-        api(
-            "POST",
-            "/api/sessions",
-            serde_json::json!({"model": "claude-opus-5-5"}),
-        ),
-    )
-    .await;
+    let (status, _, body) = send(&app, api("POST", "/api/sessions", serde_json::json!({}))).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(
         String::from_utf8_lossy(&body).contains("no anthropic key"),

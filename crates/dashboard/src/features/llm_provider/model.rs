@@ -5,7 +5,9 @@
 
 use std::collections::HashSet;
 
-use valerie_types::{ApiKeyUpdate, LlmSettingsResponse, LlmStatus, UpdateLlmSettingsRequest};
+use valerie_types::{
+    ApiKeyUpdate, LlmSettingsResponse, LlmStatus, SdlcRoleModels, UpdateLlmSettingsRequest,
+};
 
 use crate::model::error::ApiError;
 use crate::model::http;
@@ -41,6 +43,7 @@ pub fn validate_settings_form(
     google_key_input: &str,
     clear_google_key: bool,
     allowed_models_text: &str,
+    role_models: &SdlcRoleModels,
     max_tokens_cap_text: &str,
     session_idle_timeout_text: &str,
     encryption_configured: bool,
@@ -58,6 +61,40 @@ pub fn validate_settings_form(
                 "Model pattern `{pattern}` cannot contain whitespace."
             ));
         }
+    }
+
+    let mut normalized_role_models = SdlcRoleModels::default();
+    for (role, raw) in role_models.iter() {
+        let model = raw.trim();
+        if model.is_empty() {
+            return Err(format!(
+                "Enter a governed model for SDLC role `{}`.",
+                role.label()
+            ));
+        }
+        if model.chars().any(char::is_whitespace) {
+            return Err(format!(
+                "Governed model `{model}` for `{}` cannot contain whitespace.",
+                role.label()
+            ));
+        }
+        if !model.starts_with("claude-") && !model.starts_with("gemini-") {
+            return Err(format!(
+                "Governed model `{model}` for `{}` must be a claude-* or gemini-* id.",
+                role.label()
+            ));
+        }
+        let allowed = allowed_models.iter().any(|p| match p.strip_suffix('*') {
+            Some(prefix) => model.starts_with(prefix),
+            None => model == p,
+        });
+        if !allowed {
+            return Err(format!(
+                "Governed model `{model}` for `{}` is not matched by Allowed models.",
+                role.label()
+            ));
+        }
+        normalized_role_models.set_for(role, model.to_owned());
     }
 
     let max_tokens_cap = max_tokens_cap_text
@@ -99,6 +136,7 @@ pub fn validate_settings_form(
         google_upstream,
         google_api_key,
         allowed_models,
+        role_models: normalized_role_models,
         max_tokens_cap,
         session_idle_timeout_secs,
     })
@@ -177,6 +215,7 @@ mod tests {
 
     #[test]
     fn validates_form_fields_and_key_actions() {
+        let default_roles = SdlcRoleModels::default();
         // Invalid URL scheme rejected.
         assert!(
             validate_settings_form(
@@ -187,6 +226,7 @@ mod tests {
                 "",
                 false,
                 "claude-*",
+                &default_roles,
                 "64000",
                 "600",
                 true
@@ -204,6 +244,7 @@ mod tests {
                 "",
                 false,
                 "claude-*",
+                &default_roles,
                 "64000",
                 "600",
                 false
@@ -220,6 +261,7 @@ mod tests {
             "",
             false,
             "claude-*\ngemini-*",
+            &default_roles,
             "32000",
             "300",
             false,
@@ -231,6 +273,26 @@ mod tests {
         assert_eq!(cleared.max_tokens_cap, 32_000);
         assert_eq!(cleared.session_idle_timeout_secs, 300);
 
+        // Role model outside allowed_models is rejected.
+        let mut mismatch_roles = default_roles.clone();
+        mismatch_roles.developer = "gemini-3.5-flash-lite".into();
+        assert!(
+            validate_settings_form(
+                "https://api.anthropic.com",
+                "",
+                false,
+                "https://generativelanguage.googleapis.com",
+                "",
+                false,
+                "claude-*",
+                &mismatch_roles,
+                "64000",
+                "600",
+                true
+            )
+            .is_err()
+        );
+
         // Short idle timeout rejected.
         assert!(
             validate_settings_form(
@@ -241,6 +303,7 @@ mod tests {
                 "",
                 false,
                 "claude-*",
+                &default_roles,
                 "64000",
                 "30",
                 true

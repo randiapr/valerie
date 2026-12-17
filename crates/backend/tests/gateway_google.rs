@@ -135,6 +135,7 @@ async fn app(google_key: Option<&str>) -> App {
             google_upstream: format!("http://{addr}"),
             // Nothing listens there; keeps /api/llm/status off the real API.
             upstream: "http://127.0.0.1:9".into(),
+            role_models: valerie_types::SdlcRoleModels::uniform(MODEL),
             max_tokens_cap: 8_000,
             ..LlmConfig::default()
         },
@@ -207,8 +208,8 @@ impl App {
         (status, body)
     }
 
-    async fn open(&self, model: &str) -> (StatusCode, String) {
-        self.api("POST", "/api/sessions", serde_json::json!({"model": model}))
+    async fn open(&self) -> (StatusCode, String) {
+        self.api("POST", "/api/sessions", serde_json::json!({}))
             .await
     }
 
@@ -246,7 +247,7 @@ fn request(max_output: u64) -> serde_json::Value {
 #[tokio::test]
 async fn gemini_calls_go_through_with_the_org_key_and_are_billed() {
     let a = app(Some(GOOGLE_KEY)).await;
-    let (status, body) = a.open(MODEL).await;
+    let (status, body) = a.open().await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let id = serde_json::from_str::<CreateSessionResponse>(&body)
         .unwrap()
@@ -317,7 +318,7 @@ async fn gemini_calls_go_through_with_the_org_key_and_are_billed() {
 #[tokio::test]
 async fn gemini_function_responses_are_compressed() {
     let a = app(Some(GOOGLE_KEY)).await;
-    let (_, body) = a.open(MODEL).await;
+    let (_, body) = a.open().await;
     let id = serde_json::from_str::<CreateSessionResponse>(&body)
         .unwrap()
         .run_id
@@ -386,7 +387,7 @@ async fn gemini_function_responses_are_compressed() {
 #[tokio::test]
 async fn gemini_calls_are_checked() {
     let a = app(Some(GOOGLE_KEY)).await;
-    let (_, body) = a.open(MODEL).await;
+    let (_, body) = a.open().await;
     let id = serde_json::from_str::<CreateSessionResponse>(&body)
         .unwrap()
         .run_id
@@ -443,24 +444,21 @@ async fn gemini_calls_are_checked() {
     assert_eq!(headers["retry-after"], "9");
     assert!(body.contains("RESOURCE_EXHAUSTED"));
 
-    // Without a Gemini key, a gemini session is refused up front, and calls get 503.
+    // Without a Gemini key, a gemini session is refused up front.
     let b = app(None).await;
-    let (status, body) = b.open(MODEL).await;
+    let (status, body) = b.open().await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(body.contains("no google key"), "{body}");
-    let (_, body) = b.open("claude-opus-5-5").await;
-    let claude = serde_json::from_str::<CreateSessionResponse>(&body)
-        .unwrap()
-        .run_id
-        .to_string();
     assert_eq!(
-        b.gemini(&claude, TOKEN, &stream, request(100)).await.0,
-        StatusCode::SERVICE_UNAVAILABLE
-    );
-    assert_eq!(
-        b.open("gpt-6").await.0,
+        b.api(
+            "POST",
+            "/api/sessions",
+            serde_json::json!({"model": "gpt-6"})
+        )
+        .await
+        .0,
         StatusCode::BAD_REQUEST,
-        "not an allowed model"
+        "client-chosen model is forbidden"
     );
 }
 

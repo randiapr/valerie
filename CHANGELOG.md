@@ -10,6 +10,45 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and valerie adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (pre-1.0: MINOR bumps may include breaking changes).
 
+## [0.8.0] - 2026-12-17
+
+### Added
+
+- **Dashboard-governed LLM models by Core SDLC Role** (`valerie-types`, `valerie-backend`,
+  `valerie-dashboard`):
+  - Added `SdlcRole` (`architect`, `developer`, `reviewer`, `security`, `qa`, `devops`) and
+    `SdlcRoleModels` in `valerie-types`, persisted on user accounts and `<warehouse>/settings/llm.json`
+    with backwards-compatible serde defaults.
+  - Added Core SDLC Role management to `valerie-backend users add --sdlc-role <role>` /
+    `users set-sdlc-role`, `/api/users`, `/api/me`, and the dashboard **Users** page.
+  - Added per-role model governance (`role_models`, validated against `allowed_models`) to
+    `Gateway`, `/api/settings/llm`, `/api/llm/status`, and the dashboard **LLM Provider** page.
+- **`valerie-cli` full-screen `ratatui` TUI & developer UX improvements**:
+  - Replaced `rustyline` with a `ratatui` + `crossterm` TUI (`cli/src/tui/`) featuring a live
+    Markdown transcript (`pulldown-cmark`), paired tool-call/result cards, unified `edit_file`
+    diffs (`similar`), responsive background streaming with PgUp/PgDn and mouse scrolling,
+    multi-line composer (`Shift+Enter`/`Alt+Enter`), slash-command autocomplete popup, masked
+    `/token` secret input, `/verbose`, `/clear`/`/new`, `/edit` (`$VISUAL`/`$EDITOR`), `/mouse`,
+    wide-cell cleanup (`WideCellCleanupBackend`), OSC 2 window titles & OSC 9;4 progress
+    indicators (`osc.rs`), and Linux `IUTF8` backspace-erase guard (`utf8_erase.rs`).
+  - Added atomic `0600`/`0700` file writes with parent-directory `fsync` (`fs.rs`), persistent
+    bounded JSON-lines prompt history, and secret scrubbing across errors, logs, and upload
+    warnings (`redact.rs`).
+  - Added `valerie completions <shell>` (`clap_complete`), `valerie config show|get|set`,
+    `valerie trust list|revoke`, structured `valerie doctor [--json] [--local]`, and `--json`
+    output for `runs list`, `runs show`, and `usage`.
+  - Added `Last-Event-ID` SSE reconnection (up to 3 retries) and a 45-second stall watchdog to
+    `valerie runs follow`.
+
+### Changed
+
+- **Breaking (CLI model governance)**: `valerie-cli` can no longer select or override the LLM model
+  or Core SDLC Role (`--model`/`-m`, `/model`, `/role`, and `valerie config set model` are removed
+  or rejected). `POST /api/sessions` now rejects any client-supplied `model` with `400 Bad Request`,
+  resolves the authenticated user's `sdlc_role` to its governed model server-side, and returns
+  `{ run_id, model, sdlc_role, memory }`; `/llm/sessions/{id}/anthropic/...` and `/google/...`
+  reject requests whose model does not match the session's governed model.
+
 ## [0.7.4] - 2026-12-17
 
 ### Changed

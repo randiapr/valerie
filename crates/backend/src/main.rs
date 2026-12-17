@@ -22,7 +22,7 @@ use valerie_backend::state::AppState;
 use valerie_backend::storage::{self, RunStore};
 use valerie_compression::Compressor;
 use valerie_core::{Rtk, Vendor};
-use valerie_types::{LlmStoredKeyState, Role};
+use valerie_types::{LlmStoredKeyState, Role, SdlcRole};
 
 #[derive(Debug, Parser)]
 #[command(name = "valerie-backend", version, about = "valerie backend server")]
@@ -64,6 +64,9 @@ enum UsersCommand {
         /// RBAC role (`admin`, `head`, `lead`, or `member`).
         #[arg(long, default_value = "member")]
         role: Role,
+        /// Core SDLC Role (`architect`, `developer`, `reviewer`, `security`, `qa`, or `devops`).
+        #[arg(long, default_value = "developer")]
+        sdlc_role: SdlcRole,
         #[arg(long)]
         password_stdin: bool,
     },
@@ -85,6 +88,11 @@ enum UsersCommand {
     SetRole {
         email: String,
         role: Role,
+    },
+    /// Update an account's Core SDLC Role (`architect`, `developer`, `reviewer`, `security`, `qa`, or `devops`).
+    SetSdlcRole {
+        email: String,
+        sdlc_role: SdlcRole,
     },
     /// Block sign-in and revoke the user's tokens.
     Disable {
@@ -237,12 +245,22 @@ async fn admin(cfg: &Config, command: Command) -> anyhow::Result<()> {
                 email,
                 name,
                 role,
+                sdlc_role,
                 password_stdin,
             } => {
                 let user = auth
-                    .add_user_with_role(&email, &name, &read_password(password_stdin)?, role)
+                    .add_user_with_roles(
+                        &email,
+                        &name,
+                        &read_password(password_stdin)?,
+                        role,
+                        sdlc_role,
+                    )
                     .await?;
-                println!("created {} ({}, {})", user.email, user.name, user.role);
+                println!(
+                    "created {} ({}, {}, {})",
+                    user.email, user.name, user.role, user.sdlc_role
+                );
             }
             UsersCommand::InitAdmin {
                 email,
@@ -290,13 +308,21 @@ async fn admin(cfg: &Config, command: Command) -> anyhow::Result<()> {
             UsersCommand::List => {
                 for u in auth.list_users().await? {
                     let state = if u.disabled { "disabled" } else { "active" };
-                    println!("{:<40} {:<8} {:<8} {}", u.email, u.role, state, u.name);
+                    println!(
+                        "{:<40} {:<8} {:<10} {:<8} {}",
+                        u.email, u.role, u.sdlc_role, state, u.name
+                    );
                 }
             }
             UsersCommand::SetRole { email, role } => found(
                 auth.set_role(&email, role).await?,
                 &email,
                 &format!("role set to {role}"),
+            )?,
+            UsersCommand::SetSdlcRole { email, sdlc_role } => found(
+                auth.set_sdlc_role(&email, sdlc_role).await?,
+                &email,
+                &format!("SDLC role set to {sdlc_role}"),
             )?,
             UsersCommand::Disable { email } => {
                 found(auth.set_disabled(&email, true).await?, &email, "disabled")?

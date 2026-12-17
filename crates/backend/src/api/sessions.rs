@@ -32,25 +32,29 @@ pub async fn create(
     headers: HeaderMap,
     Json(req): Json<CreateSessionRequest>,
 ) -> Result<(StatusCode, Json<CreateSessionResponse>), AppError> {
-    if !state.llm.model_allowed(&req.model) {
+    if req.model.is_some() {
+        return Err(AppError::BadRequest(
+            "CLI clients cannot choose a model; models are governed by the dashboard per Core SDLC Role".into(),
+        ));
+    }
+    let sdlc_role = caller.sdlc_role();
+    let model = state.llm.model_for_role(sdlc_role);
+    if !state.llm.model_allowed(&model) {
         return Err(AppError::BadRequest(format!(
-            "model `{}` is not allowed by this backend",
-            req.model
+            "governed model `{model}` for SDLC role `{sdlc_role}` is not allowed by this backend"
         )));
     }
-    match valerie_core::Vendor::of(&req.model) {
+    match valerie_core::Vendor::of(&model) {
         None => {
             return Err(AppError::BadRequest(format!(
-                "model `{}` is not supported (use a `claude-*` or `gemini-*` model)",
-                req.model
+                "governed model `{model}` for SDLC role `{sdlc_role}` is not supported (use a `claude-*` or `gemini-*` model)"
             )));
         }
         // Say so now rather than on the session's first model call.
         Some(v) if !state.llm.serves(v) => {
             return Err(AppError::BadRequest(format!(
-                "this backend has no {} key, so `{}` can't be used",
-                v.name(),
-                req.model
+                "this backend has no {} key, so governed model `{model}` for SDLC role `{sdlc_role}` can't be used",
+                v.name()
             )));
         }
         Some(_) => {}
@@ -76,7 +80,7 @@ pub async fn create(
         // token or when auth is off.
         actor: caller.actor().or_else(|| actor(&headers)),
         prompt: SESSION_PROMPT.to_owned(),
-        model: req.model,
+        model: model.clone(),
         workspace: req.workspace,
         repo: project,
         error: None,
@@ -89,7 +93,12 @@ pub async fn create(
     state.llm.register(record);
     Ok((
         StatusCode::CREATED,
-        Json(CreateSessionResponse { run_id, memory }),
+        Json(CreateSessionResponse {
+            run_id,
+            model,
+            sdlc_role,
+            memory,
+        }),
     ))
 }
 
