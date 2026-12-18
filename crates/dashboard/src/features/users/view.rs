@@ -5,7 +5,7 @@
 //! Password modals.
 
 use leptos::prelude::*;
-use valerie_types::Role;
+use valerie_types::{Role, SdlcRole};
 
 use super::viewmodel::{UserRowItem, UsersModal, UsersViewModel};
 use crate::features::auth::viewmodel::AuthSession;
@@ -90,6 +90,7 @@ pub fn UsersPage() -> impl IntoView {
                                 <tr>
                                     <th>"User"</th>
                                     <th>"Role"</th>
+                                    <th>"SDLC Role"</th>
                                     <th>"Status"</th>
                                     <th class="hidden md:table-cell">"Created"</th>
                                     <th class="text-right">"Actions"</th>
@@ -98,7 +99,7 @@ pub fn UsersPage() -> impl IntoView {
                             <tbody>
                                 <For
                                     each=move || vm.rows().get()
-                                    key=|u| (u.email.clone(), u.name.clone(), u.role, u.disabled, u.is_self)
+                                    key=|u| (u.email.clone(), u.name.clone(), u.role, u.sdlc_role, u.disabled, u.is_self)
                                     children=move |item| view! { <UserRow item=item vm=vm /> }
                                 />
                             </tbody>
@@ -152,6 +153,9 @@ fn UserRow(item: UserRowItem, vm: UsersViewModel) -> impl IntoView {
             </td>
             <td>
                 <RoleBadge role=item.role />
+            </td>
+            <td>
+                <span class="badge badge-soft badge-sm">{item.sdlc_role.label()}</span>
             </td>
             <td>
                 {if disabled {
@@ -268,6 +272,11 @@ fn AddUserModal(vm: UsersViewModel) -> impl IntoView {
                         <p class="label">"admin > head > lead > member"</p>
                     </fieldset>
                     <fieldset class="fieldset">
+                        <legend class="fieldset-legend">"Core SDLC Role"</legend>
+                        <SdlcRoleSelect vm=vm />
+                        <p class="label">"Determines the dashboard-governed LLM model for CLI sessions."</p>
+                    </fieldset>
+                    <fieldset class="fieldset">
                         <legend class="fieldset-legend">"Password"</legend>
                         <input
                             type="password"
@@ -359,6 +368,11 @@ fn EditUserModal(vm: UsersViewModel, email: String, is_self: bool) -> impl IntoV
                         } else {
                             view! { <p class="label">"admin > head > lead > member"</p> }.into_any()
                         }}
+                    </fieldset>
+                    <fieldset class="fieldset">
+                        <legend class="fieldset-legend">"Core SDLC Role"</legend>
+                        <SdlcRoleSelect vm=vm />
+                        <p class="label">"Determines the dashboard-governed LLM model for CLI sessions."</p>
                     </fieldset>
 
                     {move || vm.form_error().get().map(|msg| view! { <ErrorAlert message=msg compact=true /> })}
@@ -473,6 +487,32 @@ fn ResetPasswordModal(vm: UsersViewModel, email: String, name: String) -> impl I
                 <button type="submit">"close"</button>
             </form>
         </dialog>
+    }
+}
+
+#[component]
+fn SdlcRoleSelect(vm: UsersViewModel) -> impl IntoView {
+    view! {
+        <select
+            class="select w-full"
+            prop:value=move || vm.form_sdlc_role().get().as_str()
+            on:change=move |ev| {
+                if let Ok(role) = event_target_value(&ev).parse::<SdlcRole>() {
+                    vm.set_form_sdlc_role(role);
+                }
+            }
+        >
+            {SdlcRole::ALL
+                .into_iter()
+                .map(|r| {
+                    view! {
+                        <option value=r.as_str() selected=move || vm.form_sdlc_role().get() == r>
+                            {r.label()}
+                        </option>
+                    }
+                })
+                .collect_view()}
+        </select>
     }
 }
 

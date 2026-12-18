@@ -154,9 +154,9 @@ pub async fn messages(
         }
     };
     let gw = &state.llm;
-    match gw.session(id, state.store.as_ref()).await {
+    let session = match gw.session(id, state.store.as_ref()).await {
         // Someone else's session looks like no session at all.
-        Ok(Some(session)) if caller.may_use(session.actor.as_deref()) => {}
+        Ok(Some(session)) if caller.may_use(session.actor.as_deref()) => session,
         Ok(_) => {
             return anthropic_error(
                 StatusCode::NOT_FOUND,
@@ -172,7 +172,7 @@ pub async fn messages(
                 "storage error",
             );
         }
-    }
+    };
     if !gw.configured() {
         return anthropic_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -188,6 +188,16 @@ pub async fn messages(
         );
     };
     let model = request["model"].as_str().unwrap_or_default().to_owned();
+    if model != session.model {
+        return anthropic_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            format!(
+                "model `{model}` does not match this session's governed model `{}`",
+                session.model
+            ),
+        );
+    }
     if !gw.model_allowed(&model) {
         return anthropic_error(
             StatusCode::BAD_REQUEST,
@@ -249,8 +259,8 @@ pub async fn google(
         }
     };
     let gw = &state.llm;
-    match gw.session(id, state.store.as_ref()).await {
-        Ok(Some(session)) if caller.may_use(session.actor.as_deref()) => {}
+    let session = match gw.session(id, state.store.as_ref()).await {
+        Ok(Some(session)) if caller.may_use(session.actor.as_deref()) => session,
         Ok(_) => {
             return google_error(
                 StatusCode::NOT_FOUND,
@@ -261,7 +271,7 @@ pub async fn google(
             tracing::error!(%id, error = %e, "looking up a session failed");
             return google_error(StatusCode::INTERNAL_SERVER_ERROR, "storage error");
         }
-    }
+    };
     let (model, streamed) = match call.split_once(':') {
         Some((m, "streamGenerateContent")) => (m.to_owned(), true),
         Some((m, "generateContent")) => (m.to_owned(), false),
@@ -272,6 +282,15 @@ pub async fn google(
             );
         }
     };
+    if model != session.model {
+        return google_error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "model `{model}` does not match this session's governed model `{}`",
+                session.model
+            ),
+        );
+    }
     if Vendor::of(&model) != Some(Vendor::Google) || !gw.model_allowed(&model) {
         return google_error(
             StatusCode::BAD_REQUEST,

@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use valerie_storage::{CatalogConfig, ObjectError, ObjectStore};
 use valerie_types::{
-    Organization, Permission, Role, UserProfile, UserSummary, slugify_organization,
+    Organization, Permission, Role, SdlcRole, UserProfile, UserSummary, slugify_organization,
 };
 
 pub use limiter::LoginLimiter;
@@ -77,6 +77,7 @@ pub struct User {
     pub name: String,
     pub disabled: bool,
     pub role: Role,
+    pub sdlc_role: SdlcRole,
     pub created_at: Timestamp,
 }
 
@@ -86,6 +87,7 @@ impl From<User> for UserSummary {
             email: u.email,
             name: u.name,
             role: u.role,
+            sdlc_role: u.sdlc_role,
             disabled: u.disabled,
             created_at: u.created_at,
         }
@@ -144,6 +146,15 @@ impl Principal {
         }
     }
 
+    /// Assigned Core SDLC Role (`architect`, `developer`, `reviewer`, `security`, `qa`, `devops`).
+    /// Used by the model gateway to resolve the dashboard-governed LLM model for CLI sessions.
+    pub fn sdlc_role(&self) -> SdlcRole {
+        match self {
+            Self::User(u) => u.sdlc_role,
+            Self::Admin | Self::Anonymous => SdlcRole::Developer,
+        }
+    }
+
     pub fn has_permission(&self, perm: Permission) -> bool {
         self.role().has_permission(perm)
     }
@@ -153,6 +164,7 @@ impl Principal {
         match self {
             Self::User(u) => {
                 UserProfile::for_role(Some(u.email.clone()), Some(u.name.clone()), u.role)
+                    .with_sdlc_role(u.sdlc_role)
             }
             Self::Admin | Self::Anonymous => UserProfile::for_role(None, None, Role::Admin),
         }
@@ -185,6 +197,8 @@ struct UserDoc {
     created_at: i64,
     #[serde(default)]
     role: Role,
+    #[serde(default)]
+    sdlc_role: SdlcRole,
     /// Incremented whenever all of the user's tokens are revoked (disable, password reset,
     /// `tokens revoke`). Any token whose `generation < token_generation` is treated as revoked
     /// immediately, even before its own object is updated.
@@ -199,6 +213,7 @@ impl UserDoc {
             name: self.name.clone(),
             disabled: self.disabled,
             role: self.role,
+            sdlc_role: self.sdlc_role,
             created_at: ts(self.created_at),
         }
     }
@@ -574,6 +589,18 @@ impl AuthStore {
         password: &str,
         role: Role,
     ) -> Result<User> {
+        self.add_user_with_roles(email, name, password, role, SdlcRole::Developer)
+            .await
+    }
+
+    pub async fn add_user_with_roles(
+        &self,
+        email: &str,
+        name: &str,
+        password: &str,
+        role: Role,
+        sdlc_role: SdlcRole,
+    ) -> Result<User> {
         let email = normalize_email(email)?;
         check_password_strength(password)?;
         let name = name.trim().to_owned();
@@ -588,6 +615,7 @@ impl AuthStore {
             disabled: false,
             created_at: now(),
             role,
+            sdlc_role,
             token_generation: 0,
         };
         let key = user_key(&email);
@@ -723,6 +751,7 @@ impl AuthStore {
             disabled: false,
             created_at: ts_now,
             role: Role::Admin,
+            sdlc_role: SdlcRole::Developer,
             token_generation: 0,
         };
         let key = user_key(&email);
@@ -738,13 +767,14 @@ impl AuthStore {
         Ok(self.get_user_doc(&email).await?.map(|d| d.to_user()))
     }
 
-    /// Atomically updates an account's name, role and/or disabled state. Disabling also revokes
-    /// all of the user's tokens. Returns `Ok(None)` for an unknown email.
+    /// Atomically updates an account's name, RBAC role, Core SDLC Role, and/or disabled state.
+    /// Disabling also revokes all of the user's tokens. Returns `Ok(None)` for an unknown email.
     pub async fn update_user(
         &self,
         email: &str,
         name: Option<&str>,
         role: Option<Role>,
+        sdlc_role: Option<SdlcRole>,
         disabled: Option<bool>,
     ) -> Result<Option<User>> {
         let email = normalize_email(email)?;
@@ -768,6 +798,9 @@ impl AuthStore {
                 if let Some(r) = role {
                     doc.role = r;
                 }
+                if let Some(sr) = sdlc_role {
+                    doc.sdlc_role = sr;
+                }
                 if let Some(d) = disabled {
                     let newly_disabled = d && !doc.disabled;
                     doc.disabled = d;
@@ -786,6 +819,19 @@ impl AuthStore {
             self.mark_tokens_revoked(&email, new_gen).await?;
         }
         Ok(Some(user))
+    }
+
+    /// Updates an account's Core SDLC Role. Returns false for an unknown email.
+    pub async fn set_sdlc_role(&self, email: &str, sdlc_role: SdlcRole) -> Result<bool> {
+        let email = normalize_email(email)?;
+        let key = user_key(&email);
+        let updated = self
+            .cas_update::<UserDoc, _, _>(&key, |doc| {
+                doc.sdlc_role = sdlc_role;
+                CasAction::Write(())
+            })
+            .await?;
+        Ok(updated.is_some())
     }
 
     /// Updates an account's RBAC role. Returns false for an unknown email.
@@ -1321,6 +1367,7 @@ mod tests {
             name: "A".into(),
             disabled: false,
             role: Role::Lead,
+            sdlc_role: SdlcRole::Developer,
             created_at: Timestamp::UNIX_EPOCH,
         };
         let p = Principal::User(user);
@@ -1455,6 +1502,7 @@ mod tests {
                 "alice@example.com",
                 Some("Alice Smith"),
                 Some(Role::Head),
+                Some(SdlcRole::Architect),
                 None,
             )
             .await
@@ -1462,11 +1510,12 @@ mod tests {
             .unwrap();
         assert_eq!(updated.name, "Alice Smith");
         assert_eq!(updated.role, Role::Head);
+        assert_eq!(updated.sdlc_role, SdlcRole::Architect);
         assert!(!updated.disabled);
         assert!(store.user_for_token(&token).await.unwrap().is_some());
 
         let disabled = store
-            .update_user("alice@example.com", None, None, Some(true))
+            .update_user("alice@example.com", None, None, None, Some(true))
             .await
             .unwrap()
             .unwrap();
@@ -1475,13 +1524,13 @@ mod tests {
 
         assert!(
             store
-                .update_user("alice@example.com", Some("   "), None, None)
+                .update_user("alice@example.com", Some("   "), None, None, None)
                 .await
                 .is_err()
         );
         assert!(
             store
-                .update_user("missing@example.com", Some("Nobody"), None, None)
+                .update_user("missing@example.com", Some("Nobody"), None, None, None)
                 .await
                 .unwrap()
                 .is_none()

@@ -43,9 +43,20 @@ pub async fn create(
     require_permission(&caller, Permission::UsersManage)?;
     let user = state
         .auth
-        .add_user_with_role(&req.email, &req.name, &req.password, req.role)
+        .add_user_with_roles(
+            &req.email,
+            &req.name,
+            &req.password,
+            req.role,
+            req.sdlc_role,
+        )
         .await?;
-    tracing::info!(email = %user.email, role = %user.role, "created user account");
+    tracing::info!(
+        email = %user.email,
+        role = %user.role,
+        sdlc_role = %user.sdlc_role,
+        "created user account"
+    );
     Ok((StatusCode::CREATED, Json(UserSummary::from(user))))
 }
 
@@ -100,12 +111,19 @@ pub async fn update(
 
     let updated = state
         .auth
-        .update_user(&target, req.name.as_deref(), req.role, req.disabled)
+        .update_user(
+            &target,
+            req.name.as_deref(),
+            req.role,
+            req.sdlc_role,
+            req.disabled,
+        )
         .await?
         .ok_or(AppError::NotFound)?;
     tracing::info!(
         email = %updated.email,
         role = %updated.role,
+        sdlc_role = %updated.sdlc_role,
         disabled = updated.disabled,
         "updated user account"
     );

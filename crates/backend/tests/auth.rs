@@ -316,12 +316,7 @@ async fn users_only_reach_their_own_sessions() {
     let bob = login(&a.router, "bob@example.com", BOB_PW).await;
 
     let (status, _, body) = send(&a.router, {
-        let mut r = with_token(
-            "POST",
-            "/api/sessions",
-            &alice,
-            serde_json::json!({"model": "claude-opus-5-5"}),
-        );
+        let mut r = with_token("POST", "/api/sessions", &alice, serde_json::json!({}));
         r.headers_mut()
             .insert("x-valerie-actor", "mallory".parse().unwrap());
         r

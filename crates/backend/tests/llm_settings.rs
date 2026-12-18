@@ -26,7 +26,8 @@ use valerie_backend::storage::{self, CatalogConfig, RunStore, StorageConfig};
 use valerie_core::{AgentError, AgentSettings, EventSink, RunOutcome};
 use valerie_types::{
     ApiKeyUpdate, CSRF_TOKEN_HEADER, CreateSessionResponse, DashboardLoginResponse, LlmKeySource,
-    LlmSettingsResponse, LlmStoredKeyState, Role, UpdateLlmSettingsRequest,
+    LlmSettingsResponse, LlmStoredKeyState, Role, SdlcRole, SdlcRoleModels,
+    UpdateLlmSettingsRequest,
 };
 
 struct NoExecutor;
@@ -248,7 +249,9 @@ async fn rbac_hot_reload_degraded_recovery_and_rotation() {
         Some(key_v1.kid().as_str())
     );
 
-    // 3. Admin updates upstream, policy, and saves an encrypted Anthropic key -> live hot-reload!
+    // 3. Admin updates upstream, policy, Core SDLC Role models, and saves an encrypted Anthropic key -> live hot-reload!
+    let mut role_models = SdlcRoleModels::uniform("claude-opus-5-5");
+    role_models.set_for(SdlcRole::Architect, "claude-opus-5-5".into());
     let update = UpdateLlmSettingsRequest {
         anthropic_upstream: fake_upstream.clone(),
         anthropic_api_key: ApiKeyUpdate::Set {
@@ -257,6 +260,7 @@ async fn rbac_hot_reload_degraded_recovery_and_rotation() {
         google_upstream: "https://generativelanguage.googleapis.com".into(),
         google_api_key: ApiKeyUpdate::Keep,
         allowed_models: vec!["claude-opus-*".into()],
+        role_models,
         max_tokens_cap: 4_096,
         session_idle_timeout_secs: 300,
     };
@@ -279,7 +283,7 @@ async fn rbac_hot_reload_degraded_recovery_and_rotation() {
     );
     assert_eq!(saved.updated_by.as_deref(), Some("admin@example.com"));
 
-    // Verify hot-reload: disallowed model rejected, allowed model forwards with stored key & cap enforced.
+    // Verify governance: client-chosen model is forbidden; omitting model resolves from SDLC role.
     let denied_session = Request::post("/api/sessions")
         .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
         .header(header::CONTENT_TYPE, "application/json")
@@ -295,13 +299,29 @@ async fn rbac_hot_reload_degraded_recovery_and_rotation() {
     let ok_session = Request::post("/api/sessions")
         .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
         .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(
-            json!({ "model": "claude-opus-5-5" }).to_string(),
-        ))
+        .body(Body::from(json!({}).to_string()))
         .unwrap();
     let (status, _, body) = send(&app1.router, ok_session).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let session: CreateSessionResponse = serde_json::from_str(&body).unwrap();
+    assert_eq!(session.model, "claude-opus-5-5");
+    assert_eq!(session.sdlc_role, SdlcRole::Developer);
+
+    // Mismatched model inside the session -> 400.
+    let wrong_model = Request::post(format!(
+        "/llm/sessions/{}/anthropic/v1/messages",
+        session.run_id
+    ))
+    .header("x-api-key", &admin_tok)
+    .header(header::CONTENT_TYPE, "application/json")
+    .body(Body::from(
+        json!({ "model": "claude-opus-5", "max_tokens": 1000, "messages": [] }).to_string(),
+    ))
+    .unwrap();
+    assert_eq!(
+        send(&app1.router, wrong_model).await.0,
+        StatusCode::BAD_REQUEST
+    );
 
     // Above hot-reloaded max_tokens_cap -> 400.
     let over_cap = Request::post(format!(
@@ -452,4 +472,117 @@ async fn rbac_hot_reload_degraded_recovery_and_rotation() {
         LlmStoredKeyState::Active
     );
     assert_eq!(final_state.anthropic.key_source, LlmKeySource::Stored);
+}
+
+#[tokio::test]
+async fn sessions_resolve_governed_model_from_user_sdlc_role() {
+    let settings_dir = tempfile::tempdir().unwrap();
+    let app = build_app(
+        settings_dir.path(),
+        MasterKeyRing::new(None, None).unwrap(),
+        Some("env-anthropic-key"),
+        Some("env-google-key"),
+    )
+    .await;
+
+    let pw = "correct-horse-battery-staple";
+    app.auth
+        .add_user_with_roles(
+            "admin@example.com",
+            "Admin",
+            pw,
+            Role::Admin,
+            SdlcRole::Architect,
+        )
+        .await
+        .unwrap();
+    app.auth
+        .add_user_with_roles(
+            "dev@example.com",
+            "Dev",
+            pw,
+            Role::Member,
+            SdlcRole::Developer,
+        )
+        .await
+        .unwrap();
+    app.auth
+        .add_user_with_roles(
+            "sec@example.com",
+            "Sec",
+            pw,
+            Role::Member,
+            SdlcRole::Security,
+        )
+        .await
+        .unwrap();
+
+    let (admin_tok, admin_cookie, admin_csrf) =
+        dashboard_login(&app.router, "admin@example.com", pw).await;
+    let (dev_tok, _, _) = dashboard_login(&app.router, "dev@example.com", pw).await;
+    let (sec_tok, _, _) = dashboard_login(&app.router, "sec@example.com", pw).await;
+
+    let mut role_models = SdlcRoleModels::default();
+    role_models.set_for(SdlcRole::Architect, "claude-opus-5-5".into());
+    role_models.set_for(SdlcRole::Developer, "gemini-3.5-flash-lite".into());
+    role_models.set_for(SdlcRole::Security, "claude-sonnet-5-5".into());
+
+    let update = UpdateLlmSettingsRequest {
+        anthropic_upstream: "https://api.anthropic.com".into(),
+        anthropic_api_key: ApiKeyUpdate::Keep,
+        google_upstream: "https://generativelanguage.googleapis.com".into(),
+        google_api_key: ApiKeyUpdate::Keep,
+        allowed_models: vec!["claude-*".into(), "gemini-*".into()],
+        role_models,
+        max_tokens_cap: 16_000,
+        session_idle_timeout_secs: 600,
+    };
+    let (status, _, body) = send(
+        &app.router,
+        Request::put("/api/llm/settings")
+            .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+            .header(header::COOKIE, &admin_cookie)
+            .header(CSRF_TOKEN_HEADER, &admin_csrf)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_string(&update).unwrap()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    for (tok, expected_role, expected_model) in [
+        (&admin_tok, SdlcRole::Architect, "claude-opus-5-5"),
+        (&dev_tok, SdlcRole::Developer, "gemini-3.5-flash-lite"),
+        (&sec_tok, SdlcRole::Security, "claude-sonnet-5-5"),
+    ] {
+        let (status, _, body) = send(
+            &app.router,
+            Request::post("/api/sessions")
+                .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let opened: CreateSessionResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!(opened.sdlc_role, expected_role);
+        assert_eq!(opened.model, expected_model);
+    }
+
+    // Disallowing a role's governed model must be rejected by settings validation.
+    let mut bad_update = update;
+    bad_update.allowed_models = vec!["claude-*".into()];
+    let (status, _, _) = send(
+        &app.router,
+        Request::put("/api/llm/settings")
+            .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+            .header(header::COOKIE, &admin_cookie)
+            .header(CSRF_TOKEN_HEADER, &admin_csrf)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_string(&bad_update).unwrap()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }

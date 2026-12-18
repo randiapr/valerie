@@ -34,7 +34,7 @@ use valerie_compression::{Compressor, Dialect};
 use valerie_core::Vendor;
 use valerie_types::{
     LlmKeySource, LlmProviderSettings, LlmSettingsResponse, LlmStatus, LlmStoredKeyState,
-    RtkSavings, RunId, RunSource, RunStatus, UpdateLlmSettingsRequest,
+    RtkSavings, RunId, RunSource, RunStatus, SdlcRole, UpdateLlmSettingsRequest,
 };
 
 pub use settings::{
@@ -120,6 +120,7 @@ impl GatewayRuntime {
                 env_key_configured: self.env_google_key.is_some(),
             },
             allowed_models: self.cfg.allowed_models.clone(),
+            role_models: self.cfg.role_models.clone(),
             max_tokens_cap: self.cfg.max_tokens_cap,
             session_idle_timeout_secs: self.cfg.session_idle_timeout_secs,
             encryption_configured: ring.has_primary(),
@@ -297,6 +298,15 @@ impl Gateway {
                 Some(prefix) => model.starts_with(prefix),
                 None => model == p,
             })
+    }
+
+    /// Dashboard-governed model assigned to interactive CLI sessions for `role`.
+    pub fn model_for_role(&self, role: SdlcRole) -> String {
+        self.runtime_read()
+            .cfg
+            .role_models
+            .model_for(role)
+            .to_owned()
     }
 
     /// How long an open session may go unheard before it is closed as abandoned.
@@ -550,7 +560,7 @@ impl Gateway {
     }
 
     pub async fn status(&self) -> LlmStatus {
-        let (upstream, google_upstream, providers) = {
+        let (upstream, google_upstream, providers, role_models) = {
             let rt = self.runtime_read();
             let mut providers = Vec::new();
             if rt.active_anthropic_key().is_some() {
@@ -563,6 +573,7 @@ impl Gateway {
                 rt.cfg.upstream.clone(),
                 rt.cfg.google_upstream.clone(),
                 providers,
+                rt.cfg.role_models.clone(),
             )
         };
         // Any HTTP answer means the upstream is reachable (the API itself answers 404 here).
@@ -592,6 +603,7 @@ impl Gateway {
             google_upstream,
             google_upstream_ok,
             compressed: self.compressor.enabled(),
+            role_models,
         }
     }
 }

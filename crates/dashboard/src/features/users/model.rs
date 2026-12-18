@@ -4,8 +4,8 @@
 //! Users Model: HTTP API calls and pure validation/URL helpers for `/api/users`.
 
 use valerie_types::{
-    CreateUserRequest, ResetUserPasswordRequest, RevokeTokensResponse, Role, UpdateUserRequest,
-    UserSummary,
+    CreateUserRequest, ResetUserPasswordRequest, RevokeTokensResponse, Role, SdlcRole,
+    UpdateUserRequest, UserSummary,
 };
 
 use crate::model::error::ApiError;
@@ -40,6 +40,7 @@ pub fn validate_create_user(
     password: &str,
     confirm: &str,
     role: Role,
+    sdlc_role: SdlcRole,
 ) -> Result<CreateUserRequest, String> {
     let email = email.trim().to_owned();
     let name = name.trim().to_owned();
@@ -59,6 +60,7 @@ pub fn validate_create_user(
         name,
         password: password.to_owned(),
         role,
+        sdlc_role,
     })
 }
 
@@ -125,7 +127,8 @@ mod tests {
                 "Alice",
                 "long enough password",
                 "long enough password",
-                Role::Member
+                Role::Member,
+                SdlcRole::Developer,
             )
             .is_err()
         );
@@ -135,18 +138,30 @@ mod tests {
                 " ",
                 "long enough password",
                 "long enough password",
-                Role::Member
+                Role::Member,
+                SdlcRole::Developer,
             )
             .is_err()
         );
-        assert!(validate_create_user("a@x.com", "Alice", "short", "short", Role::Member).is_err());
+        assert!(
+            validate_create_user(
+                "a@x.com",
+                "Alice",
+                "short",
+                "short",
+                Role::Member,
+                SdlcRole::Developer,
+            )
+            .is_err()
+        );
         assert!(
             validate_create_user(
                 "a@x.com",
                 "Alice",
                 "long enough password",
                 "mismatch long pass!",
-                Role::Member
+                Role::Member,
+                SdlcRole::Developer,
             )
             .is_err()
         );
@@ -157,11 +172,13 @@ mod tests {
             "long enough password",
             "long enough password",
             Role::Lead,
+            SdlcRole::Architect,
         )
         .unwrap();
         assert_eq!(req.email, "alice@example.com");
         assert_eq!(req.name, "Alice");
         assert_eq!(req.role, Role::Lead);
+        assert_eq!(req.sdlc_role, SdlcRole::Architect);
 
         assert!(validate_password_reset("short", "short").is_err());
         assert!(validate_password_reset("long enough password", "other long password").is_err());

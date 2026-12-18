@@ -137,6 +137,7 @@ mod tests {
             name: None,
             admin: false,
             role: Role::Admin,
+            sdlc_role: valerie_types::SdlcRole::Developer,
             permissions: Role::Admin.permissions(),
             organization: None,
         };
@@ -149,6 +150,7 @@ mod tests {
             name: None,
             admin: true,
             role: Role::Admin,
+            sdlc_role: valerie_types::SdlcRole::Developer,
             permissions: Role::Admin.permissions(),
             organization: None,
         };

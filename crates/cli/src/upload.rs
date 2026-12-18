@@ -17,7 +17,7 @@ use valerie_core::EventSink;
 use valerie_types::{AgentEvent, RunId, SessionEventsRequest};
 
 use crate::client::{Client, UploadError};
-use crate::render::Printer;
+use crate::redact;
 
 const MAX_BATCH: usize = 64;
 const LINGER: Duration = Duration::from_millis(200);
@@ -34,6 +34,17 @@ enum Msg {
     Flush(oneshot::Sender<()>),
 }
 
+#[derive(Clone)]
+pub struct UploadSender {
+    tx: mpsc::UnboundedSender<Msg>,
+}
+
+impl UploadSender {
+    pub fn send(&self, event: AgentEvent) {
+        let _ = self.tx.send(Msg::Event(clip(event)));
+    }
+}
+
 pub struct Uploader {
     tx: mpsc::UnboundedSender<Msg>,
     _task: JoinHandle<()>,
@@ -45,6 +56,12 @@ impl Uploader {
         Self {
             tx,
             _task: tokio::spawn(run(client, run_id, rx)),
+        }
+    }
+
+    pub fn sender(&self) -> UploadSender {
+        UploadSender {
+            tx: self.tx.clone(),
         }
     }
 
@@ -124,7 +141,10 @@ async fn run(client: Client, run_id: RunId, mut rx: mpsc::UnboundedReceiver<Msg>
                     closed = matches!(e, UploadError::Closed(_));
                     if !warned {
                         warned = true;
-                        eprintln!("warning: sending session events to the backend failed: {e}");
+                        tracing::warn!(
+                            "sending session events to the backend failed: {}",
+                            redact::scrub_secrets(&e.to_string())
+                        );
                     }
                 }
             }
@@ -154,15 +174,16 @@ async fn upload(
     Err(last.expect("at least one attempt"))
 }
 
-/// The session's sink: prints each event and uploads it.
-pub struct Tee<'a> {
-    pub printer: &'a Printer,
-    pub uploader: &'a Uploader,
+/// Forwards every emitted [`AgentEvent`] both to the live TUI channel and to the backend
+/// [`Uploader`].
+pub struct TuiSink {
+    pub tx: mpsc::UnboundedSender<AgentEvent>,
+    pub uploader: UploadSender,
 }
 
-impl EventSink for Tee<'_> {
+impl EventSink for TuiSink {
     fn emit(&self, event: AgentEvent) {
-        self.printer.print(&event);
+        let _ = self.tx.send(event.clone());
         self.uploader.send(event);
     }
 }

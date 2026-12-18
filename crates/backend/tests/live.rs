@@ -134,7 +134,7 @@ impl App {
                 "POST",
                 "/api/sessions",
                 &self.alice,
-                serde_json::json!({"model": "claude-opus-5-5"}),
+                serde_json::json!({}),
             ))
             .await;
         assert_eq!(status, StatusCode::CREATED, "{body}");

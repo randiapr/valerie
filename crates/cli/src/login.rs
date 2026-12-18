@@ -9,7 +9,6 @@
 //! token is saved per backend URL in `credentials.json`, readable only by the user.
 
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -24,6 +23,7 @@ use tokio::net::{TcpListener, TcpStream};
 use valerie_types::CliTokenRequest;
 
 use crate::client::Client;
+use crate::fs;
 
 /// How long the browser has to complete the sign-in.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -65,29 +65,19 @@ impl Credentials {
         }
     }
 
-    /// Written to a temporary file created with mode 0600, then renamed into place.
+    /// Atomically written via a PID-scoped `0600` staging file, fsynced, and renamed into place.
     fn write(&self, file: &CredentialFile) -> anyhow::Result<()> {
-        let dir = self
-            .path
-            .parent()
-            .context("credentials path has no parent")?;
-        std::fs::create_dir_all(dir)?;
-        let tmp = self.path.with_extension("json.tmp");
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts
-            .open(&tmp)
-            .with_context(|| format!("writing {}", tmp.display()))?;
-        f.write_all(serde_json::to_string_pretty(file)?.as_bytes())?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(&tmp, &self.path)?;
-        Ok(())
+        let json = serde_json::to_vec_pretty(file)?;
+        fs::write_atomic(&self.path, &json, true)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Returns the stored credential for `backend`, even if expired (for `doctor` diagnostics).
+    pub fn inspect(&self, backend: &str) -> Option<Credential> {
+        self.read().backends.remove(backend)
     }
 
     /// The unexpired credential for `backend`.
@@ -293,7 +283,16 @@ async fn wait_for_code(listener: &TcpListener, state: &str) -> anyhow::Result<St
 }
 
 /// The browser login. `open` receives the sign-in URL (normally [`open_browser`]).
+/// When `quiet` is true (interactive TUI), suppresses raw stderr output so the TUI stays clean.
 pub async fn login_with(client: &Client, open: impl FnOnce(&str)) -> anyhow::Result<Credential> {
+    login_with_mode(client, open, false).await
+}
+
+async fn login_with_mode(
+    client: &Client,
+    open: impl FnOnce(&str),
+    quiet: bool,
+) -> anyhow::Result<Credential> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .context("listening on a loopback port for the sign-in redirect")?;
@@ -305,9 +304,13 @@ pub async fn login_with(client: &Client, open: impl FnOnce(&str)) -> anyhow::Res
         client.base(),
         pkce_challenge(&verifier)
     );
-    eprintln!("Sign in to valerie in your browser:\n  {url}");
+    if !quiet {
+        eprintln!("Sign in to valerie in your browser:\n  {url}");
+    }
     open(&url);
-    eprintln!("Waiting for the browser (Ctrl-C to cancel)…");
+    if !quiet {
+        eprintln!("Waiting for the browser (Ctrl-C to cancel)…");
+    }
 
     let code = tokio::select! {
         code = tokio::time::timeout(LOGIN_TIMEOUT, wait_for_code(&listener, &state)) => {
@@ -348,17 +351,25 @@ pub enum TokenSource {
     None,
 }
 
-/// The browser login for an interactive session. The credential is saved when it can be;
-/// otherwise the caller keeps it for this run only, and the session goes on either way.
-pub async fn sign_in(client: &Client, creds: Option<&Credentials>) -> anyhow::Result<Credential> {
-    let cred = login_with(client, open_browser).await?;
-    let who = format!("Signed in as {} ({})", cred.email, cred.name);
-    match creds.map(|c| c.put(client.base(), cred.clone())) {
-        Some(Ok(())) => eprintln!("{who}."),
-        Some(Err(e)) => {
-            eprintln!("{who}, for this session only: saving the sign-in failed ({e:#}).");
-        }
-        None => eprintln!("{who}, for this session only: set HOME or XDG_CONFIG_HOME to keep it."),
+/// The browser login for an interactive TUI session. Saves the credential when possible, calls
+/// `on_url` with the sign-in URL so the TUI can display it (important when `VALERIE_NO_BROWSER=1`
+/// or over SSH), and opens the browser.
+pub async fn sign_in_notifying(
+    client: &Client,
+    creds: Option<&Credentials>,
+    on_url: impl FnOnce(&str),
+) -> anyhow::Result<Credential> {
+    let cred = login_with_mode(
+        client,
+        |url| {
+            on_url(url);
+            open_browser(url);
+        },
+        true,
+    )
+    .await?;
+    if let Some(c) = creds {
+        let _ = c.put(client.base(), cred.clone());
     }
     Ok(cred)
 }

@@ -5,7 +5,7 @@
 //! and Google Gemini gateway settings, encrypted API keys, rotation, and recovery.
 
 use leptos::prelude::*;
-use valerie_types::{LlmKeySource, LlmProviderSettings, LlmStoredKeyState};
+use valerie_types::{LlmKeySource, LlmProviderSettings, LlmStoredKeyState, SdlcRole};
 
 use super::viewmodel::LlmProviderViewModel;
 use crate::features::auth::viewmodel::AuthSession;
@@ -245,6 +245,35 @@ pub fn LlmProviderPage() -> impl IntoView {
                                         "One model id or prefix pattern per line (a trailing * matches any prefix)."
                                     </p>
                                 </fieldset>
+
+                                <div class="flex flex-col gap-3 pt-2 border-t border-base-300">
+                                    <div>
+                                        <h3 class="text-sm font-semibold">"Governed model contract by Core SDLC Role"</h3>
+                                        <p class="text-xs text-base-content/60">
+                                            "CLI sessions cannot choose a model; the gateway assigns each user the model governed for their Core SDLC Role."
+                                        </p>
+                                    </div>
+                                    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                                        {SdlcRole::ALL
+                                            .into_iter()
+                                            .map(|role| {
+                                                view! {
+                                                    <fieldset class="fieldset">
+                                                        <legend class="fieldset-legend">{role.label()}</legend>
+                                                        <input
+                                                            type="text"
+                                                            class="input w-full font-mono text-sm"
+                                                            placeholder="claude-opus-5-5"
+                                                            disabled=move || vm.is_busy().get()
+                                                            prop:value=move || vm.role_models().get().model_for(role).to_owned()
+                                                            on:input=move |ev| vm.set_role_model(role, event_target_value(&ev))
+                                                        />
+                                                    </fieldset>
+                                                }
+                                            })
+                                            .collect_view()}
+                                    </div>
+                                </div>
 
                                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
                                     <fieldset class="fieldset">

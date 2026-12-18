@@ -19,23 +19,27 @@ anyhow.workspace = true
 # Browser login: PKCE (RFC 7636) and random state.
 base64.workspace = true
 clap.workspace = true
+clap_complete = "4.6"
+crossterm = { version = "0.29", features = ["event-stream"] }
 futures.workspace = true
 getrandom.workspace = true
 jiff.workspace = true
+pulldown-cmark = { version = "0.13", default-features = false }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm", "unstable-rendered-line-info"] }
 reqwest = { workspace = true, features = ["json"] }
-# Line editing for the interactive session.
-rustyline = "19.0.0"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+similar = { version = "3", default-features = false, features = ["text"] }
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 toml.workspace = true
-# Writes `/backend` and `/model` back to config.toml, keeping the user's comments.
+# Writes `/backend` and config updates back to config.toml, keeping the user's comments.
 toml_edit = "0.25.21"
 tracing.workspace = true
 tracing-subscriber.workspace = true
+unicode-width = "0.2"
 
 [target.'cfg(unix)'.dependencies]
 # Restoring the terminal on SIGHUP/SIGTERM, and signal numbers.

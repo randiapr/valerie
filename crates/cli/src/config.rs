@@ -2,12 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The CLI's settings file, `~/.config/valerie/config.toml`. Every key is optional, and flags
-//! and env vars win over it. The setup prompt writes `backend_url` and `model` back to it.
+//! and env vars win over it. Model selection is governed by the dashboard per Core SDLC Role, so
+//! any legacy `model` key in `config.toml` is ignored with a notice.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use serde::Deserialize;
+
+use crate::fs;
 
 pub const DEFAULT_BACKEND: &str = "http://127.0.0.1:8787";
 
@@ -16,6 +19,7 @@ pub const DEFAULT_BACKEND: &str = "http://127.0.0.1:8787";
 #[serde(default)]
 pub struct FileConfig {
     pub backend_url: Option<String>,
+    /// Legacy key kept only so we can warn that models are governed by the dashboard.
     pub model: Option<String>,
     pub max_turns: Option<u32>,
 }
@@ -33,6 +37,19 @@ impl FileConfig {
             Err(_) => Self::default(),
         }
     }
+
+    /// Parses `dir/config.toml`, returning `Ok(None)` if the file does not exist and `Err` if it
+    /// is unreadable or invalid TOML (for `valerie doctor`).
+    pub fn check(dir: &Path) -> Result<Option<Self>, String> {
+        let path = dir.join("config.toml");
+        match std::fs::read_to_string(&path) {
+            Ok(text) => toml::from_str::<Self>(&text)
+                .map(Some)
+                .map_err(|e| format!("{}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
+    }
 }
 
 /// `$XDG_CONFIG_HOME/valerie`, else `~/.config/valerie`.
@@ -43,9 +60,29 @@ pub fn config_dir() -> Option<PathBuf> {
     Some(base.join("valerie"))
 }
 
-/// Sets `key` to `value` in `dir/config.toml` and returns the file's path. The rest of the file,
-/// comments included, stays as it was.
-pub fn save(dir: &Path, key: &str, value: &str) -> anyhow::Result<PathBuf> {
+/// Validates and normalizes a backend URL (`host:port` implies `http://host:port`; strips trailing
+/// `/`).
+pub fn validate_backend_url(input: &str) -> Result<String, String> {
+    let input = input.trim();
+    let full = if input.contains("://") {
+        input.to_owned()
+    } else {
+        format!("http://{input}")
+    };
+    match reqwest::Url::parse(&full) {
+        Ok(url) if matches!(url.scheme(), "http" | "https") && url.host_str().is_some() => {
+            Ok(full.trim_end_matches('/').to_owned())
+        }
+        _ => Err(format!(
+            "{input} isn't a backend URL; for example http://127.0.0.1:8787"
+        )),
+    }
+}
+
+fn edit_doc(
+    dir: &Path,
+    mutate: impl FnOnce(&mut toml_edit::DocumentMut),
+) -> anyhow::Result<PathBuf> {
     let path = dir.join("config.toml");
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
@@ -55,11 +92,23 @@ pub fn save(dir: &Path, key: &str, value: &str) -> anyhow::Result<PathBuf> {
     let mut doc: toml_edit::DocumentMut = text
         .parse()
         .with_context(|| format!("{} isn't valid TOML", path.display()))?;
-    doc[key] = toml_edit::value(value);
-    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    std::fs::write(&path, doc.to_string())
-        .with_context(|| format!("writing {}", path.display()))?;
+    mutate(&mut doc);
+    fs::write_atomic(&path, doc.to_string().as_bytes(), false)?;
     Ok(path)
+}
+
+/// Sets a string `key` to `value` in `dir/config.toml` atomically, preserving comments.
+pub fn save(dir: &Path, key: &str, value: &str) -> anyhow::Result<PathBuf> {
+    edit_doc(dir, |doc| {
+        doc[key] = toml_edit::value(value);
+    })
+}
+
+/// Sets an integer `key` to `value` in `dir/config.toml` atomically, preserving comments.
+pub fn save_u32(dir: &Path, key: &str, value: u32) -> anyhow::Result<PathBuf> {
+    edit_doc(dir, |doc| {
+        doc[key] = toml_edit::value(i64::from(value));
+    })
 }
 
 #[cfg(test)]
@@ -83,15 +132,14 @@ mod tests {
         )
         .unwrap();
         save(&dir, "backend_url", "http://b:8787").unwrap();
-        save(&dir, "model", "gemini-3.5-flash-lite").unwrap();
+        save_u32(&dir, "max_turns", 50).unwrap();
 
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("# my settings"), "{text}");
         assert!(text.contains("rtk_path"), "{text}");
         let file = FileConfig::load(Some(&dir));
         assert_eq!(file.backend_url.as_deref(), Some("http://b:8787"));
-        assert_eq!(file.model.as_deref(), Some("gemini-3.5-flash-lite"));
-        assert_eq!(file.max_turns, Some(40));
+        assert_eq!(file.max_turns, Some(50));
     }
 
     #[test]
@@ -99,7 +147,22 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("config.toml");
         std::fs::write(&path, "backend_url = \n").unwrap();
-        assert!(save(home.path(), "model", "claude-opus-5-5").is_err());
+        assert!(save(home.path(), "backend_url", "http://127.0.0.1:8787").is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "backend_url = \n");
+    }
+
+    #[test]
+    fn validates_backend_urls() {
+        assert_eq!(
+            validate_backend_url("http://127.0.0.1:8787/").as_deref(),
+            Ok("http://127.0.0.1:8787")
+        );
+        assert_eq!(
+            validate_backend_url("localhost:8787").as_deref(),
+            Ok("http://localhost:8787")
+        );
+        assert!(validate_backend_url("ftp://h").is_err());
+        assert!(validate_backend_url("http://").is_err());
+        assert!(validate_backend_url("not a url").is_err());
     }
 }

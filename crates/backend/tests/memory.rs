@@ -130,7 +130,7 @@ impl App {
     }
 
     async fn session(&self, token: &str, project: Option<&str>) -> CreateSessionResponse {
-        let mut body = serde_json::json!({"model": "claude-opus-5-5"});
+        let mut body = serde_json::json!({});
         if let Some(p) = project {
             body["project"] = p.into();
         }
@@ -442,7 +442,7 @@ async fn sessions_without_memory() {
         .call(
             &a.alice,
             "/api/sessions",
-            serde_json::json!({"model": "claude-opus-5-5", "project": "/srv/git/repo.git"}),
+            serde_json::json!({"project": "/srv/git/repo.git"}),
         )
         .await;
     assert_eq!(
