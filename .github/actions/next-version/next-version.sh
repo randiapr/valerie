@@ -3,7 +3,8 @@ set -euo pipefail
 
 # Computes the next vX.Y.Z tag from Conventional Commits since the last
 # release: any "!:" or "BREAKING CHANGE:"/"BREAKING-CHANGE:" footer bumps
-# major, any "feat:" bumps minor, any "fix:", "perf:", "refactor:" or "chore:"
+# major (or minor while pre-1.0, i.e. major == 0, matching CHANGELOG.md),
+# any "feat:" bumps minor, any "fix:", "perf:", "refactor:" or "chore:"
 # bumps patch. No matching commits means no release.
 #
 # When no vX.Y.Z tag exists yet and --manifest points to a Cargo.toml with a
@@ -131,6 +132,10 @@ if [[ "$bump" == "none" ]]; then
             break
         fi
     done
+fi
+
+if [[ "$bump" == "major" && $((10#$major)) -eq 0 ]]; then
+    bump="minor"
 fi
 
 next_version=""
