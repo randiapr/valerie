@@ -152,7 +152,7 @@ pub struct ContextRecallRequest {
     /// Restrict results to nodes touching at least one of these file paths (empty = all files).
     #[serde(default)]
     pub file_paths: Vec<String>,
-    /// Optional exact substring filter (backed by HelixDB `v3.10.0` substring index) for error
+    /// Optional exact substring filter (backed by HelixDB `v3.10.1` substring index) for error
     /// codes, CVEs, commit SHAs, or symbol names.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub substring: Option<String>,
@@ -189,6 +189,86 @@ pub struct ContextRecallResponse {
     pub hits: Vec<ContextHit>,
 }
 
+/// Default traversal depth for [`ContextGraphStore::lineage`] (immediate 1-hop edges only).
+pub const DEFAULT_LINEAGE_DEPTH: usize = 1;
+/// Hard upper bound on multi-hop lineage depth.
+pub const MAX_LINEAGE_DEPTH: usize = 8;
+/// Default cap on deduplicated multi-hop reachable nodes per direction.
+pub const DEFAULT_LINEAGE_LIMIT: usize = 64;
+/// Hard upper bound on deduplicated multi-hop reachable nodes per direction.
+pub const MAX_LINEAGE_LIMIT: usize = 200;
+/// Default maximum hop count for [`ShortestPathRequest`].
+pub const DEFAULT_PATH_MAX_DEPTH: usize = 6;
+/// Hard upper bound on shortest-path hop depth.
+pub const MAX_PATH_DEPTH: usize = 16;
+
+/// Options controlling multi-hop lineage expansion in [`ContextGraphStore::lineage`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineageOptions {
+    /// Maximum hop depth (`1..=8`). `1` returns immediate labeled edges only; values `> 1` also
+    /// populate `outgoing_reachable` and `incoming_reachable` via streamed `repeat`.
+    #[serde(default = "default_lineage_depth")]
+    pub max_depth: usize,
+    /// Maximum deduplicated reachable nodes returned per direction when `max_depth > 1`.
+    #[serde(default = "default_lineage_limit")]
+    pub limit: usize,
+}
+
+impl Default for LineageOptions {
+    fn default() -> Self {
+        Self {
+            max_depth: DEFAULT_LINEAGE_DEPTH,
+            limit: DEFAULT_LINEAGE_LIMIT,
+        }
+    }
+}
+
+fn default_lineage_depth() -> usize {
+    DEFAULT_LINEAGE_DEPTH
+}
+
+fn default_lineage_limit() -> usize {
+    DEFAULT_LINEAGE_LIMIT
+}
+
+/// Edge traversal direction for [`ShortestPathRequest`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PathDirection {
+    #[default]
+    Out,
+    In,
+    Both,
+}
+
+/// Request to find an unweighted shortest path between two SDLC context nodes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortestPathRequest {
+    pub from: String,
+    pub to: String,
+    /// Optional edge relation label filter (e.g. `SUPERSEDES`, `RESOLVED_BY`, `IMPLEMENTS`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relation: Option<String>,
+    /// Edge traversal direction (`out`, `in`, or `both`; defaults to `out`).
+    #[serde(default)]
+    pub direction: PathDirection,
+    /// Maximum path length in hops (`1..=16`; defaults to `6`).
+    #[serde(default = "default_path_max_depth")]
+    pub max_depth: usize,
+}
+
+fn default_path_max_depth() -> usize {
+    DEFAULT_PATH_MAX_DEPTH
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ShortestPathResponse {
+    /// True when a path was found between `from` and `to` within `max_depth` hops.
+    pub found: bool,
+    /// Ordered context nodes from `from` to `to` (inclusive); empty when `found` is false.
+    pub nodes: Vec<ContextHit>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LineageEdge {
     pub relation: String,
@@ -200,6 +280,12 @@ pub struct LineageResponse {
     pub node: ContextHit,
     pub outgoing: Vec<LineageEdge>,
     pub incoming: Vec<LineageEdge>,
+    /// Deduplicated outgoing nodes reachable within `1..=max_depth` hops when `max_depth > 1`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outgoing_reachable: Vec<ContextHit>,
+    /// Deduplicated incoming nodes reachable within `1..=max_depth` hops when `max_depth > 1`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incoming_reachable: Vec<ContextHit>,
 }
 
 /// Graph-native SDLC context operations implemented by `valerie-context` and its remote client.
@@ -211,5 +297,15 @@ pub trait ContextGraphStore: Send + Sync {
         namespace: &str,
         request: ContextRecallRequest,
     ) -> Result<ContextRecallResponse>;
-    async fn lineage(&self, namespace: &str, node_id: &str) -> Result<Option<LineageResponse>>;
+    async fn lineage(
+        &self,
+        namespace: &str,
+        node_id: &str,
+        options: LineageOptions,
+    ) -> Result<Option<LineageResponse>>;
+    async fn shortest_path(
+        &self,
+        namespace: &str,
+        request: ShortestPathRequest,
+    ) -> Result<ShortestPathResponse>;
 }

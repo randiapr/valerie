@@ -71,7 +71,7 @@ async fn main() -> anyhow::Result<()> {
             .context("loading Qwen3-Embedding-0.6B ONNX embedder")?,
     );
 
-    tracing::info!(mode = cfg.mode.as_str(), "opening embedded HelixDB v3.10.0");
+    tracing::info!(mode = cfg.mode.as_str(), "opening embedded HelixDB v3.10.1");
     let backend = Arc::new(
         HelixContextBackend::open(&cfg.storage, &cfg.cache, cfg.mode, embedder)
             .await

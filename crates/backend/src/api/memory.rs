@@ -11,7 +11,9 @@ use axum::{Extension, Json};
 use jiff::Timestamp;
 use serde::Deserialize;
 use valerie_memory::context::{
-    ContextRecallRequest, ContextRecallResponse, LineageResponse, UpsertContextNodesRequest,
+    ContextRecallRequest, ContextRecallResponse, DEFAULT_LINEAGE_DEPTH, DEFAULT_LINEAGE_LIMIT,
+    LineageOptions, LineageResponse, ShortestPathRequest, ShortestPathResponse,
+    UpsertContextNodesRequest,
 };
 use valerie_types::{
     MemoryRecallRequest, MemoryRecallResponse, MemoryTurnRequest, RememberRequest, RunId,
@@ -119,6 +121,10 @@ pub async fn remember(
 #[derive(Debug, Deserialize)]
 pub struct LineageParams {
     pub id: String,
+    #[serde(default)]
+    pub depth: Option<usize>,
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 pub async fn upsert_context_nodes(
@@ -149,10 +155,24 @@ pub async fn context_lineage(
     Query(q): Query<LineageParams>,
 ) -> Result<Json<LineageResponse>, AppError> {
     let (scope, _, _) = scope(&state, &caller, id).await?;
+    let options = LineageOptions {
+        max_depth: q.depth.unwrap_or(DEFAULT_LINEAGE_DEPTH),
+        limit: q.limit.unwrap_or(DEFAULT_LINEAGE_LIMIT),
+    };
     state
         .memory
-        .context_lineage(&scope, &q.id)
+        .context_lineage(&scope, &q.id, options)
         .await?
         .map(Json)
         .ok_or(AppError::NotFound)
+}
+
+pub async fn context_shortest_path(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Principal>,
+    Path(id): Path<RunId>,
+    Json(req): Json<ShortestPathRequest>,
+) -> Result<Json<ShortestPathResponse>, AppError> {
+    let (scope, _, _) = scope(&state, &caller, id).await?;
+    Ok(Json(state.memory.context_shortest_path(&scope, req).await?))
 }

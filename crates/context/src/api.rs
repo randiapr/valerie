@@ -16,8 +16,9 @@
 //! | POST | `/v1/namespaces/{ns}/recall` | semantic, lexical, or hybrid RRF recall |
 //! | GET | `/v1/namespaces/{ns}/count` | exact committed record count |
 //! | POST | `/v1/namespaces/{ns}/context/nodes` | upsert SDLC context nodes and edges (writer only) |
-//! | POST | `/v1/namespaces/{ns}/context/recall` | scoped hybrid/substring SDLC context recall |
-//! | GET | `/v1/namespaces/{ns}/context/lineage` | cross-stage incoming/outgoing node lineage |
+//! | POST | `/v1/namespaces/{ns}/context/recall` | scoped native hybrid/substring SDLC context recall |
+//! | GET | `/v1/namespaces/{ns}/context/lineage` | cross-stage 1-hop and multi-hop node lineage |
+//! | POST | `/v1/namespaces/{ns}/context/path` | unweighted bidirectional shortest path between nodes |
 
 use std::sync::Arc;
 
@@ -32,8 +33,9 @@ use serde::Deserialize;
 use subtle::ConstantTimeEq;
 use tower_http::trace::TraceLayer;
 use valerie_memory::context::{
-    ContextGraphStore, ContextRecallRequest, ContextRecallResponse, LineageResponse,
-    UpsertContextNodesRequest,
+    ContextGraphStore, ContextRecallRequest, ContextRecallResponse, DEFAULT_LINEAGE_DEPTH,
+    DEFAULT_LINEAGE_LIMIT, LineageOptions, LineageResponse, ShortestPathRequest,
+    ShortestPathResponse, UpsertContextNodesRequest,
 };
 use valerie_memory::wire::{
     CountResponse, ErrorBody, MetaResponse, OpenNamespaceResponse, PutRecordsRequest,
@@ -69,6 +71,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/namespaces/{ns}/context/recall", post(recall_context))
         .route("/namespaces/{ns}/context/lineage", get(context_lineage))
+        .route("/namespaces/{ns}/context/path", post(context_shortest_path))
         .layer(from_fn_with_state(state.clone(), require_token));
 
     Router::new()
@@ -227,6 +230,10 @@ async fn count(
 #[derive(Debug, Deserialize)]
 struct LineageQuery {
     id: String,
+    #[serde(default)]
+    depth: Option<usize>,
+    #[serde(default)]
+    limit: Option<usize>,
 }
 
 async fn upsert_context_nodes(
@@ -251,7 +258,11 @@ async fn context_lineage(
     Path(ns): Path<String>,
     Query(q): Query<LineageQuery>,
 ) -> Result<Response, ApiError> {
-    match state.backend.lineage(&ns, &q.id).await? {
+    let options = LineageOptions {
+        max_depth: q.depth.unwrap_or(DEFAULT_LINEAGE_DEPTH),
+        limit: q.limit.unwrap_or(DEFAULT_LINEAGE_LIMIT),
+    };
+    match state.backend.lineage(&ns, &q.id, options).await? {
         Some(resp) => Ok(Json::<LineageResponse>(resp).into_response()),
         None => Ok((
             StatusCode::NOT_FOUND,
@@ -262,6 +273,14 @@ async fn context_lineage(
         )
             .into_response()),
     }
+}
+
+async fn context_shortest_path(
+    State(state): State<AppState>,
+    Path(ns): Path<String>,
+    Json(req): Json<ShortestPathRequest>,
+) -> Result<Json<ShortestPathResponse>, ApiError> {
+    Ok(Json(state.backend.shortest_path(&ns, req).await?))
 }
 
 struct ApiError {
@@ -352,7 +371,7 @@ mod tests {
         let mut cfg = RemoteConfig::new(format!("http://{addr}"));
         cfg.token = Some("secret-context-token".into());
         let remote = RemoteMemoryBackend::connect(cfg).await.unwrap();
-        assert!(remote.describe().contains("helix-db v3.10.0"));
+        assert!(remote.describe().contains("helix-db v3.10.1"));
         assert!(remote.open("p-1").await.unwrap().is_none());
 
         let store = remote.open_or_create("p-1").await.unwrap();
@@ -386,6 +405,101 @@ mod tests {
             .unwrap();
         assert_eq!(recalled.hits.len(), 1);
         assert_eq!(recalled.hits[0].id, "t1");
+
+        // SDLC context multi-hop lineage & shortest-path round-trip through RemoteMemoryBackend.
+        use valerie_memory::context::{
+            ContextLinkInput, ContextNodeInput, NodeStatus, PathDirection, SdlcStage,
+        };
+        remote
+            .upsert_nodes(
+                "p-1",
+                vec![
+                    ContextNodeInput {
+                        id: "plan/1".into(),
+                        stage: SdlcStage::Planning,
+                        kind: "adr".into(),
+                        title: "Plan one".into(),
+                        content: "Initial architecture".into(),
+                        status: NodeStatus::Active,
+                        file_paths: vec![],
+                        artifact_ref: None,
+                        timestamp: Some(10),
+                        supersedes: vec![],
+                        resolves: vec![],
+                        links: vec![],
+                    },
+                    ContextNodeInput {
+                        id: "code/1".into(),
+                        stage: SdlcStage::Coding,
+                        kind: "pr".into(),
+                        title: "Code one".into(),
+                        content: "Implements plan one".into(),
+                        status: NodeStatus::Active,
+                        file_paths: vec![],
+                        artifact_ref: None,
+                        timestamp: Some(20),
+                        supersedes: vec![],
+                        resolves: vec![],
+                        links: vec![ContextLinkInput {
+                            relation: "IMPLEMENTS".into(),
+                            target_id: "plan/1".into(),
+                        }],
+                    },
+                    ContextNodeInput {
+                        id: "test/1".into(),
+                        stage: SdlcStage::Testing,
+                        kind: "suite".into(),
+                        title: "Test one".into(),
+                        content: "Verifies code one".into(),
+                        status: NodeStatus::Active,
+                        file_paths: vec![],
+                        artifact_ref: None,
+                        timestamp: Some(30),
+                        supersedes: vec![],
+                        resolves: vec![],
+                        links: vec![ContextLinkInput {
+                            relation: "VERIFIES".into(),
+                            target_id: "code/1".into(),
+                        }],
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        let lineage = remote
+            .lineage(
+                "p-1",
+                "test/1",
+                LineageOptions {
+                    max_depth: 3,
+                    limit: 10,
+                },
+            )
+            .await
+            .unwrap()
+            .expect("remote lineage");
+        let reach_ids: Vec<&str> = lineage
+            .outgoing_reachable
+            .iter()
+            .map(|h| h.id.as_str())
+            .collect();
+        assert_eq!(reach_ids, vec!["code/1", "plan/1"]);
+        let path = remote
+            .shortest_path(
+                "p-1",
+                ShortestPathRequest {
+                    from: "test/1".into(),
+                    to: "plan/1".into(),
+                    relation: None,
+                    direction: PathDirection::Out,
+                    max_depth: 4,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(path.found);
+        let path_ids: Vec<&str> = path.nodes.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(path_ids, vec!["test/1", "code/1", "plan/1"]);
 
         // Missing token must be rejected.
         let bad = RemoteMemoryBackend::connect(RemoteConfig::new(format!("http://{addr}"))).await;

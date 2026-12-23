@@ -18,7 +18,8 @@ use reqwest::{Client, RequestBuilder, Response, StatusCode};
 
 use crate::context::{
     ContextGraphStore, ContextNodeInput, ContextRecallRequest, ContextRecallResponse,
-    LineageResponse, UpsertContextNodesRequest,
+    LineageOptions, LineageResponse, ShortestPathRequest, ShortestPathResponse,
+    UpsertContextNodesRequest,
 };
 use crate::wire::{
     CountResponse, ErrorBody, MetaResponse, OpenNamespaceResponse, PutRecordsRequest,
@@ -234,8 +235,15 @@ impl ContextGraphStore for RemoteMemoryBackend {
         decode_json(resp).await
     }
 
-    async fn lineage(&self, namespace: &str, node_id: &str) -> Result<Option<LineageResponse>> {
+    async fn lineage(
+        &self,
+        namespace: &str,
+        node_id: &str,
+        options: LineageOptions,
+    ) -> Result<Option<LineageResponse>> {
         validate_namespace(namespace)?;
+        let depth = options.max_depth.to_string();
+        let limit = options.limit.to_string();
         let resp = self
             .shared
             .auth(
@@ -245,7 +253,11 @@ impl ContextGraphStore for RemoteMemoryBackend {
                         self.shared
                             .read_endpoint(&format!("/v1/namespaces/{namespace}/context/lineage")),
                     )
-                    .query(&[("id", node_id)]),
+                    .query(&[
+                        ("id", node_id),
+                        ("depth", depth.as_str()),
+                        ("limit", limit.as_str()),
+                    ]),
             )
             .send()
             .await
@@ -254,6 +266,27 @@ impl ContextGraphStore for RemoteMemoryBackend {
             return Ok(None);
         }
         Ok(Some(decode_json(resp).await?))
+    }
+
+    async fn shortest_path(
+        &self,
+        namespace: &str,
+        request: ShortestPathRequest,
+    ) -> Result<ShortestPathResponse> {
+        validate_namespace(namespace)?;
+        let resp = self
+            .shared
+            .auth(
+                self.shared.http.post(
+                    self.shared
+                        .read_endpoint(&format!("/v1/namespaces/{namespace}/context/path")),
+                ),
+            )
+            .json(&request)
+            .send()
+            .await
+            .map_err(backend_err)?;
+        decode_json(resp).await
     }
 }
 

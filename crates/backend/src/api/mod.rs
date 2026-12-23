@@ -27,6 +27,10 @@
 //! | POST   | /api/sessions/{id}/memory/recall | `MemoryRecallRequest` → hits from the project's earlier sessions |
 //! | POST   | /api/sessions/{id}/memory/turns | store one finished turn verbatim (`MemoryTurnRequest`) |
 //! | POST   | /api/sessions/{id}/memory/remember | store a fact the agent chose to keep (`RememberRequest`) |
+//! | POST   | /api/sessions/{id}/context/nodes | upsert SDLC context nodes and edges (`UpsertContextNodesRequest`) |
+//! | POST   | /api/sessions/{id}/context/recall | scoped SDLC context recall (`ContextRecallRequest`) |
+//! | GET    | /api/sessions/{id}/context/lineage | cross-stage 1-hop & multi-hop lineage (`?id=&depth=&limit=`) |
+//! | POST   | /api/sessions/{id}/context/path | unweighted shortest path between context nodes (`ShortestPathRequest`) |
 //! | POST   | /api/sessions/{id}/retrieve | `RetrieveRequest` → the full text of a shortened tool result |
 //! | GET    | /api/llm/status           | `LlmStatus` (provider key, upstream reachable) |
 //! | GET    | /api/auth/setup           | `AuthSetupStatus` (whether first-run admin init is open) |
@@ -115,6 +119,10 @@ pub fn router(state: AppState, dashboard_dir: Option<&Path>) -> Router {
         .route(
             "/sessions/{id}/context/lineage",
             get(memory::context_lineage),
+        )
+        .route(
+            "/sessions/{id}/context/path",
+            post(memory::context_shortest_path),
         )
         .route("/sessions/{id}/retrieve", post(sessions::retrieve))
         .route("/llm/status", get(llm::status))

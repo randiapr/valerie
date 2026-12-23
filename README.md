@@ -16,9 +16,9 @@ crates/
   storage/    valerie-storage    shared storage: append-only Iceberg tables + objects on RustFS (S3)
   compression/ valerie-compression  token compression of tool output in model calls (originals on RustFS)
   backend/    valerie-backend    axum API, model gateway, accounts, run orchestration, its Iceberg tables
-  context/    valerie-context    dedicated memory & SDLC context graph service (embedded HelixDB v3.10.0 + Qwen3-Embedding-0.6B)
+  context/    valerie-context    dedicated memory & SDLC context graph service (embedded HelixDB v3.10.1 + Qwen3-Embedding-0.6B)
   runner/     valerie-runner     ephemeral compute worker for decoupled server-side runs (sh, git, Apache-2.0 rtk)
-  cli/        valerie-cli        `valerie` binary: interactive sessions, login, run history
+  cli/        valerie-cli        `valerie` binary: full-screen ratatui TUI, login, diagnostics, run history
   dashboard/  valerie-dashboard  Leptos CSR web UI (trunk), served by the backend
   memory/     valerie-memory     long-term memory trait, Qwen3-Embedding-0.6B ONNX, SDLC graph DTOs, remote HTTP client
   bench/      valerie-bench      `valerie-bench` binary: LoCoMo long-term memory benchmark
@@ -37,11 +37,11 @@ Solid arrows show workspace crate dependencies (crates using `valerie-core` also
 flowchart TB
     subgraph clients["Clients & UI"]
         cli["`**valerie-cli** (crates/cli)
-        Interactive terminal binary: PKCE browser login,
-        folder trust, local agent loop, event uploads & run history`"]
+        Full-screen ratatui TUI binary: folder trust, PKCE browser
+        login, local agent loop, event uploads & diagnostics`"]
         dashboard["`**valerie-dashboard** (crates/dashboard)
-        Leptos CSR web UI (WASM): live SSE run viewer,
-        usage analytics, RBAC user admin & LLM settings`"]
+        Leptos CSR web UI (WASM): first-run setup, live SSE run viewer,
+        usage analytics, RBAC/SDLC role admin & LLM settings`"]
         bench["`**valerie-bench** (crates/bench)
         LoCoMo memory benchmark harness: RAG/full QA,
         retrieval-only recall & Porter-stemmed F1 scoring`"]
@@ -55,7 +55,7 @@ flowchart TB
         Ephemeral server-side compute worker: temp git clone,
         sh/git/Apache-2.0 rtk & NDJSON event stream`"]
         context["`**valerie-context** (crates/context, :8789)
-        Memory & SDLC context graph service: embedded HelixDB v3.10.0
+        Memory & SDLC context graph service: embedded HelixDB v3.10.1
         (HNSW, BM25, substring index) + Qwen3 ONNX`"]
     end
 
@@ -74,7 +74,7 @@ flowchart TB
         Qwen3-Embedding-0.6B ONNX, remote client & keyword fallback`"]
         types["`**valerie-types** (crates/types)
         WASM-compatible API DTOs, AgentEvent, RunId (UUIDv7),
-        RBAC Role/Permission & project_key normalization`"]
+        RBAC Role/Permission, SdlcRole & project_key normalization`"]
     end
 
     %% Runtime HTTP/SSE interactions
@@ -104,15 +104,16 @@ flowchart TB
 
 ```
 $ cd my-project && valerie
-  1. signed in?  no → browser sign-in (built-in accounts) → token stored in ~/.config/valerie
-  2. trust this folder? [y/N]   (asked once per folder; nothing is read before a yes)
-  3. > a request in plain English
+  1. trust this folder?         (modal asked once per folder; nothing is read before a yes)
+  2. signed in?  no → browser sign-in (or /token in the setup TUI) → token in ~/.config/valerie
+  3. session opened: backend resolves your Core SDLC Role to its dashboard-governed model
+  4. > a request in plain English
        recall: notes from earlier sessions on this project → a <memory> block before it
        agent loop, in this terminal: tools act on this folder
        model calls → backend gateway (compresses tool output) → Anthropic (claude-*)
                                                                → Google    (gemini-*)
        events → the dashboard and `valerie runs follow`, live; the turn → project memory
-  4. /exit (or Ctrl-D): the session is recorded with its status, usage, cost and savings
+  5. /exit (or Ctrl-D): the session is recorded with its status, usage, cost and savings
 ```
 
 There is no `valerie run`: interactive is the only way to work. The CLI never holds a provider
@@ -139,6 +140,14 @@ key and needs no local rtk.
   `/llm/sessions/{id}/{anthropic|google}`.
   - It checks the caller's sign-in and that the session is theirs, applies the model allow-list
     and output-token cap, and swaps in the server's key.
+  - **Dashboard-only model governance:** `POST /api/sessions` rejects any client-supplied `model`
+    (`400 Bad Request`), resolves the user's Core SDLC Role (`architect`, `developer`, `reviewer`,
+    `security`, `qa`, `devops`) through `role_models` (validated against `allowed_models`), and
+    enforces that governed model on every `/anthropic` and `/google` call.
+  - Upstreams, `allowed_models`, `role_models`, `max_tokens_cap`, `session_idle_timeout_secs`, and
+    optional AES-256-GCM encrypted API keys live in `<warehouse>/settings/llm.json`, managed via the
+    dashboard's admin **LLM Provider** page and hot-reloaded without a restart
+    (`ANTHROPIC_API_KEY` and `GEMINI_API_KEY` remain env fallbacks).
   - It compresses the tool output in the request (Anthropic and Gemini alike), streams the reply
     back unchanged, and records each call's usage, cost and savings.
 - **Compression engine (`valerie-compression`)**: runs in the gateway on every call.
@@ -154,10 +163,17 @@ key and needs no local rtk.
   - The client sends its raw history on every call and the gateway recompresses all of it.
     Every rewrite is a pure function of the output and the startup settings, so the prompt
     prefix stays byte-stable and the provider's prompt cache keeps hitting.
-- **Accounts**: built-in accounts on the backend (`just users add`).
+- **Accounts & RBAC**: built-in accounts on the backend, bootstrapped via the dashboard's
+  first-run `/setup` wizard, `VALERIE_ORG_*` / `VALERIE_ADMIN_*` env vars, or `just users init-admin`,
+  and managed in the dashboard **Users** page or via `just users add|list|set-role|set-sdlc-role|disable|enable|reset-password`.
+  - Hierarchical RBAC roles (`admin > head > lead > member`, default `member`) control access to
+    runs, cancellation (`lead`+, or a user's own run), usage analytics (`head`+), and user/LLM
+    administration (`admin`).
+  - Each account also carries a Core SDLC Role (`architect`, `developer`, `reviewer`, `security`,
+    `qa`, `devops`; default `developer`) that selects its governed model for CLI sessions.
   - `valerie` signs in through the browser: a PKCE-bound one-time code is redirected to the CLI
     on loopback, and the CLI trades it for a 90-day token.
-  - `valerie logout` revokes the token.
+  - `valerie logout` revokes the token (`valerie-backend tokens list|revoke` manages tokens per user).
 - **Project memory and SDLC context (`valerie-context`)**: one memory per git project (the
   normalized `origin`, so every clone shares it), shared by everyone who works on it through this
   backend.
@@ -165,11 +181,14 @@ key and needs no local rtk.
   - Before each turn, notes recalled from earlier sessions go in front of the user's message.
     After it, the turn is stored verbatim: what the user typed and the final reply, with
     recognizable secrets masked.
-  - Served by the dedicated `valerie-context` service (embedded HelixDB `v3.10.0` backed by
+  - Served by the dedicated `valerie-context` service (embedded HelixDB `v3.10.1` backed by
     RustFS/S3 with bounded NVMe hybrid caches + in-process `Qwen3-Embedding-0.6B` INT8 ONNX @ 768d,
     hybrid cosine HNSW + BM25 RRF retrieval, top 5, plus SDLC graph edges and substring index).
-    Supports a single `--mode writer` and horizontal `--mode reader` replicas. Local in-memory
-    dev falls back to an in-memory keyword store when no `context_url` is configured.
+    Supports a single `--mode writer` and horizontal `--mode reader` replicas, with zero-I/O
+    SlateDB `StorageState` probes (`/healthz` stays `200` while `fenced` to avoid restart-fencing
+    loops; `/readyz` returns `200` only when open and index authorities are ready) and writer-only
+    `POST /v1/flush` for clean writer handoff. Local in-memory dev falls back to an in-memory
+    keyword store when no `context_url` is configured.
 - **Live sessions**: the CLI uploads its agent events in batches.
   - The dashboard and `valerie runs follow` show a session as it happens, and the run history
     keeps it.
@@ -203,7 +222,8 @@ current metadata file is a small object in the warehouse bucket:
 <warehouse>/catalog/<namespace>/<table>.table     {"metadata_location": ...}
 <warehouse>/tables/<namespace>/<table>/           Iceberg metadata and Parquet data files
 <warehouse>/objects/compression/v1/...            originals of compressed tool output
-<warehouse>/auth/                                 accounts, CLI tokens and one-time login codes
+<warehouse>/auth/                                 accounts, organization, CLI tokens and one-time login codes
+<warehouse>/settings/llm.json                     model gateway upstreams, policy, role_models and encrypted API keys
 ```
 
 - A commit writes a new metadata file, then swaps the table's pointer with `If-Match` on the
@@ -235,15 +255,15 @@ is what the backend and the compression engine build their tables on:
 | `objects.rs`   | `ObjectStore`: plain objects (opendal S3, memory or disk), with conditional writes |
 
 The backend's own tables, rows and queries are in `crates/backend/src/storage/`
-(`schema.rs`, `codec.rs`, `reader.rs`, and `store.rs` with `IcebergStore`, the `RunStore`
-implementation).
+(`schema.rs`, `codec.rs`, `model.rs`, `reader.rs`, and `store.rs` with `IcebergStore`, the
+`RunStore` implementation).
 
 Writes are batched: a table commits at 5k rows, after 10s, or when a run or session ends.
 Active runs and open sessions are served from memory, so the dashboard never waits on a commit.
 
 **Project memory is stored in Iceberg and indexed by `valerie-context`.**
 - Every memory record goes to the `memories` table, which lives on RustFS with the others.
-- `valerie-context` persists its embedded HelixDB `v3.10.0` graph, HNSW vector index, and BM25/substring
+- `valerie-context` persists its embedded HelixDB `v3.10.1` graph, HNSW vector index, and BM25/substring
   indexes on RustFS (`valerie-helix` bucket via SlateDB) with bounded local NVMe hybrid caches.
 - The first time a project's memory is opened, the backend rebuilds the namespace in
   `valerie-context` from the `memories` Iceberg table when the namespace is missing, unusable
@@ -424,6 +444,7 @@ erDiagram
         string name "Display name"
         string password_hash "Argon2id PHC string"
         string role "member | lead | head | admin"
+        string sdlc_role "architect | developer | reviewer | security | qa | devops"
         boolean disabled "Account disabled flag"
         long token_generation "Monotonic bulk-revocation watermark"
         long created_at "Unix epoch seconds"
@@ -461,6 +482,7 @@ erDiagram
         string anthropic_upstream "Anthropic base URL"
         string google_upstream "Gemini base URL"
         string[] allowed_models "Model allow-list patterns"
+        object role_models "Per-SdlcRole governed model mapping (SdlcRoleModels)"
         long max_tokens_cap "Max output tokens cap"
         long session_idle_timeout_secs "CLI idle reaper timeout"
         long updated_at "Nullable; Unix epoch seconds"
@@ -482,7 +504,7 @@ erDiagram
 Defined in [`crates/context/src/helix.rs`](crates/context/src/helix.rs),
 [`crates/context/src/sdlc.rs`](crates/context/src/sdlc.rs), and
 [`crates/memory/src/context.rs`](crates/memory/src/context.rs). Persisted in embedded HelixDB
-`v3.10.0` on RustFS (`valerie-helix` via SlateDB) with 768d `Qwen3-Embedding-0.6B` HNSW vectors,
+`v3.10.1` on RustFS (`valerie-helix` via SlateDB) with 768d `Qwen3-Embedding-0.6B` HNSW vectors,
 Tantivy BM25 text indexes, and substring indexes.
 
 ```mermaid
@@ -555,10 +577,11 @@ answering over 10 long two-person conversations, 1,986 questions in 5 categories
   `run.json` and refuses to mix in different ones. `predictions.jsonl` gets one line per
   question; rerunning skips answered questions and retries failed ones.
 
-The `valerie-context` service retrieves with hybrid search: HelixDB `v3.10.0` Tantivy BM25 plus
-cosine HNSW over local `Qwen3-Embedding-0.6B` INT8 ONNX embeddings (768d via Matryoshka truncation),
-fused by reciprocal rank. The model is pinned to one Hugging Face revision, SHA-256 checked, and
-downloaded (~596 MB) into `valerie-context`'s model cache on first start.
+The `valerie-context` service retrieves with native HelixDB `v3.10.1` single-snapshot hybrid
+search (`hybrid_search_nodes` with `RrfK::DEFAULT = 60`): Tantivy BM25 plus cosine HNSW over local
+`Qwen3-Embedding-0.6B` INT8 ONNX embeddings (768d via Matryoshka truncation). The model is pinned
+to one Hugging Face revision, SHA-256 checked, and downloaded (~596 MB) into `valerie-context`'s
+model cache on first start.
 
 **Baseline so far:** `valerie-context` hybrid retrieval over dialogs, top 5, reaches **57.1% evidence
 recall** across all 1,986 questions. By category: single-hop 64.6%, multi-hop 25.9%, temporal 65.5%,
@@ -567,7 +590,7 @@ open-domain 33.3%, adversarial 61.6%. No LLM-scored run has been made yet.
 ## Quick start
 
 Requirements:
-- Rust 1.100 (pinned in `rust-toolchain.toml`), and [`just`](https://github.com/casey/just).
+- Rust 1.100 (pinned in `rust-toolchain.toml`, MSRV 1.100.1), and [`just`](https://github.com/casey/just).
 - For server-side runs: `rtk` on PATH (`just install-rtk` installs the pinned Apache-2.0 edition;
   both the `valerie-runner` and `valerie-backend` Docker images ship it).
 - `trunk` for the dashboard.
@@ -577,15 +600,16 @@ Requirements:
   runtime.
 
 ```sh
-just setup                    # .env and config/valerie.toml; then fill in .env:
-                              # ANTHROPIC_API_KEY and/or GEMINI_API_KEY, VALERIE_API_TOKEN (admin)
+just setup                    # .env, config/valerie.toml and config/context.toml; fill in .env:
+                              # ANTHROPIC_API_KEY and/or GEMINI_API_KEY, VALERIE_API_TOKEN (admin),
+                              # and VALERIE_LLM_MASTER_KEY to store encrypted keys in the dashboard
 
 # Backend
 just install-rtk              # rtk next to the backend, for server-side runs (Apache-2.0 edition)
-just backend                  # in memory, http://127.0.0.1:8787
+just backend                  # in memory, http://127.0.0.1:8787 (auto-builds dashboard when stale)
 just docker-backend-persist   # or persistent: everything on RustFS in Docker (config/valerie.toml)
 just users add you@example.com --name "Your Name" --sdlc-role developer  # account + Core SDLC role
-just dashboard-build          # the backend serves it at /
+just dashboard-build          # explicitly build crates/dashboard/dist (served by backend at /)
 
 # Each developer
 just install-cli
@@ -611,12 +635,16 @@ centrally by admins per Core SDLC Role (`architect`, `developer`, `reviewer`, `s
 `devops`) in the dashboard's **LLM Provider** and **Users** pages, so the CLI cannot override the
 model or role.
 
-Inside a session, `/` opens the interactive command palette (`/help`, `/status`, `/verbose`,
-`/clear`, `/new`, `/doctor`, `/edit`, `/mouse`, `/exit`), Ctrl-C cancels the running request,
-PgUp/PgDn or the mouse wheel scroll the transcript while a turn streams, and `/exit` or Ctrl-D
-ends the session. The CLI's settings (`backend_url`, `max_turns`) can go in
-`~/.config/valerie/config.toml` (managed with `valerie config show|get|set`); flags and
-`VALERIE_BACKEND_URL` override them.
+Inside a session, the full-screen TUI renders live Markdown, paired tool-call/result cards, and
+unified `edit_file` diffs. `/` opens the interactive command palette (`/help`, `/status` or
+`/cost`, `/verbose`, `/clear` or `/new`, `/doctor`, `/edit` or `Ctrl+G`, `/mouse` or `Alt+M` to
+toggle mouse capture for native drag selection, `/exit` or `/quit`). `Shift+Enter`/`Alt+Enter`
+inserts a newline, Ctrl-C cancels the running request, PgUp/PgDn or the mouse wheel scroll the
+transcript while a turn streams, and `/exit` or Ctrl-D ends the session. The CLI's settings
+(`backend_url`, `max_turns`) can go in `~/.config/valerie/config.toml` (managed with
+`valerie config show|get|set`); flags and env vars (`VALERIE_BACKEND_URL`, `VALERIE_API_TOKEN`,
+`VALERIE_LOG`, `VALERIE_NO_BROWSER`, `VALERIE_HEARTBEAT_SECS`) override them. Trusted folders live
+in `trusted.json` (`valerie trust list|revoke`).
 
 `just` with no arguments lists every recipe. Without `just`, the plain commands are in the
 `justfile`.
@@ -626,7 +654,7 @@ ends the session. The CLI's settings (`backend_url`, `max_turns`) can go in
 `backend`, `context`, `runner`, `cli` and `bench` each have a `crates/<crate>/Dockerfile` (built
 from the repo root, all running as nonroot uid `65532` and carrying `LICENSE`/`NOTICE` under
 `/usr/share/licenses/valerie/`).
-- **The `valerie-context` image** runs on `debian:trixie-slim` with embedded HelixDB `v3.10.0` and
+- **The `valerie-context` image** runs on `debian:trixie-slim` with embedded HelixDB `v3.10.1` and
   in-process `Qwen3-Embedding-0.6B` INT8 ONNX. It persists data on RustFS (`valerie-helix` bucket)
   with bounded local NVMe hybrid caches and exposes `/readyz` on `:8789`.
 - **The `valerie-runner` image** runs on `debian:trixie-slim` with `sh`, `git` and pinned Apache-2.0
@@ -650,7 +678,7 @@ To build the images from local source instead, use `deploy/docker-compose.local.
 ```sh
 just docker-up                                  # GHCR images: RustFS, context (:8789), runner, backend + dashboard (:8787)
 just docker-up-local                            # build from local source (deploy/docker-compose.local.yml)
-just docker-users add you@example.com --name "Your Name"
+just docker-users add you@example.com --name "Your Name" --sdlc-role developer
 docker compose -f deploy/docker-compose.yml --env-file .env run --rm bench locomo --retrieval-only
 ```
 
@@ -701,9 +729,9 @@ Locally: `just changelog-check`, `just license` (`just license-fix` adds missing
 `just audit`, `just deny`.
 
 Every push to `main` maintains a draft GitHub release (`draft-release.yaml`), computing the next
-`vX.Y.Z` tag from Conventional Commits since the last `vX.Y.Z` tag (falling back to
-`[workspace.package].version` in `Cargo.toml` before the first release) and listing the commits
-since that tag. Publishing the draft triggers `publish.yaml`, which builds and pushes the images
+`vX.Y.Z` tag from Conventional Commits since the last `vX.Y.Z` tag (breaking changes bump minor
+rather than major while pre-1.0, falling back to `[workspace.package].version` in `Cargo.toml`
+before the first release) and listing the commits since that tag. Publishing the draft triggers `publish.yaml`, which builds and pushes the images
 `ghcr.io/randiapr/valerie-backend`, `ghcr.io/randiapr/valerie-context`,
 `ghcr.io/randiapr/valerie-runner` and `ghcr.io/randiapr/valerie-bench` (linux/amd64 and
 linux/arm64) and attaches the `valerie` CLI archives for Linux x86_64, Windows x86_64 and macOS
@@ -712,8 +740,8 @@ arm64 (each with a `.sha256`) to that release. A failed publish can be rerun by 
 
 ## Dependencies worth knowing
 
-- **HelixDB `v3.10.0` embedded (git dependency in `valerie-context` only).** The `embedded` feature
-  is not published to crates.io, so `crates/context` depends on `HelixDB/helix-db` tag `v3.10.0`
+- **HelixDB `v3.10.1` embedded (git dependency in `valerie-context` only).** The `embedded` feature
+  is not published to crates.io, so `crates/context` depends on `HelixDB/helix-db` tag `v3.10.1`
   (and its `HelixDB/slatedb` fork). Upstream `helix-metrics` is replaced via
   `[patch."https://github.com/HelixDB/helix-db.git"]` with a local Apache-2.0 no-op stub
   (`crates/context/helix-metrics-noop`) to keep the workspace strictly Apache-2.0/permissive.
@@ -727,18 +755,30 @@ arm64 (each with a `.sha256`) to that release. A failed publish can be rerun by 
 ## Security notes
 
 - **Provider keys live on the backend only.** The CLI holds a valerie token, never a provider
-  key. Agent shell commands (local and server-side) run with a scrubbed environment.
+  key. Keys saved through the dashboard **LLM Provider** page are encrypted at rest in
+  `<warehouse>/settings/llm.json` with AES-256-GCM (`VALERIE_LLM_MASTER_KEY`, plus optional
+  `VALERIE_LLM_MASTER_KEY_PREVIOUS` for zero-downtime rotation via
+  `valerie-backend llm rotate-key`; `llm status` and `llm reset-keys` support auditing and
+  break-glass recovery). Agent shell commands (local and server-side) run with a scrubbed
+  environment, and server-side `rtk` runs with `RTK_TELEMETRY_DISABLED=1`.
 - **Auth.** People sign in through the browser with built-in accounts.
   - Passwords are argon2id and tokens are stored as SHA-256 hashes.
   - Login codes are single-use, PKCE-bound, and redirect only to the CLI's loopback port.
   - `VALERIE_API_TOKEN` is a shared admin token. With neither an admin token nor any account,
-    auth is off and a warning is logged.
+    auth is off and a warning is logged; the dashboard opens `/setup` to create the first
+    administrator (guarded by an atomic initialization sentinel), enabling auth immediately.
+  - Dashboard `/api/*` endpoints (runs, usage, users, LLM settings) require both a valid Bearer
+    token and an active `tower-sessions` cookie (`valerie.sid`) plus matching `x-csrf-token`
+    header (or `?csrf=` on SSE `/events`).
   - Sign-in lockouts are per email and kept in memory.
   - Before exposing the backend beyond a trusted network, put a rate limit in front of
     `/auth/cli/*` and serve it over HTTPS.
-- **Who sees what.** Any signed-in user can list every run and session and watch any of them
-  live, including what the agent read and the output of its commands. Sessions can only be used,
-  finished and written to by their own user (or the admin token).
+- **Who sees what (RBAC).** Any signed-in user (`member`+) can list and view runs and sessions
+  live, including what the agent read and the output of its commands, and cancel their own server
+  runs. Cancelling other users' runs requires `lead`+, viewing usage analytics requires `head`+,
+  and managing users or LLM provider settings requires `admin`. CLI sessions can only be used,
+  finished and written to by their own user (or the admin token), and their model is locked
+  server-side to the user's governed Core SDLC Role.
 - **Shared project memory.**
   - Anyone with an account who knows a project's git origin can read that project's memory.
   - Turns are stored verbatim with secrets masked, but masking is best effort: it knows common
@@ -750,8 +790,10 @@ arm64 (each with a `.sha256`) to that release. A failed publish can be rerun by 
     so a fresh `valerie-context` namespace rebuilds automatically from there.
 - **Local sessions run as you.** The agent runs commands in the folder you trusted, with your
   permissions; that is what the trust prompt asks.
-- **No sandbox for server-side runs.** They execute model-chosen shell commands as the backend's
-  user. Run the backend in a container or VM per environment, and add per-run container
+- **No sandbox for server-side runs.** When `runner_url` is configured (as in Docker Compose),
+  they run in the ephemeral `valerie-runner` worker with no durable storage and a temporary
+  workspace removed on exit; otherwise they execute model-chosen shell commands as the backend's
+  user. Run the backend/runner in a container or VM per environment, and add per-run container
   isolation before untrusted use.
 - **Stored tool output.** The compression engine keeps the original of every tool output it
   shortened on RustFS (`objects/compression/v1/…`), with nothing deleting it. Those originals
