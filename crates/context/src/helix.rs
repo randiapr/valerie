@@ -1,7 +1,7 @@
 // Copyright 2026 Randi Apriansyah
 // SPDX-License-Identifier: Apache-2.0
 
-//! Embedded HelixDB v3.10.0 [`MemoryBackend`] and [`MemoryStore`] implementation.
+//! Embedded HelixDB v3.10.1 [`MemoryBackend`] and [`MemoryStore`] implementation.
 //!
 //! - Holds [`Arc<HelixDB>`] directly via `HelixDB::open_with_config` (writer) or
 //!   `HelixDB::open_reader_with_config` (reader), with embedded telemetry explicitly disabled
@@ -9,7 +9,8 @@
 //! - On S3/RustFS (`StorageConfig::S3`), enables a bounded `CacheMode::Hybrid` local NVMe cache
 //!   so HNSW hops and SlateDB reads avoid S3 round-trips.
 //! - Uses tenant-partitioned (`namespace`) cosine vector and Tantivy BM25 text indexes with
-//!   strong search consistency (default in HelixDB), so every committed `put` is immediately
+//!   strong search consistency (default in HelixDB) and native single-snapshot hybrid search
+//!   (`hybrid_search_nodes` with `RrfK::DEFAULT`), so every committed `put` is immediately
 //!   searchable with zero batch-rebuild delay.
 //! - Reads [`StorageState`] directly from SlateDB's status channel (zero I/O, updated even while
 //!   idle) for liveness/readiness probes and exposes [`HelixContextBackend::flush_writer_memtable`]
@@ -17,7 +18,7 @@
 //! - Retries transient `index_backpressure` errors (guaranteed rejected without effect by HelixDB)
 //!   with bounded exponential backoff.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -49,15 +50,31 @@ const LABEL_META: &str = "NamespaceMeta";
 const LABEL_RECORD: &str = "MemoryRecord";
 /// Maximum records inserted in one transactional `write_batch`.
 ///
-/// HelixDB v3.10.0 scales optimizer limits per batch root and leases 1M node/edge IDs at a time.
+/// HelixDB v3.10.1 scales optimizer limits per batch root and leases 1M node/edge IDs at a time.
 const WRITE_BATCH_SIZE: usize = 128;
 /// Maximum retry attempts when HelixDB returns retryable `index_backpressure`.
 const BACKPRESSURE_MAX_ATTEMPTS: usize = 5;
 const BACKPRESSURE_INITIAL_BACKOFF_MS: u64 = 25;
-/// Standard Reciprocal Rank Fusion smoothing constant.
-pub(crate) const RRF_K: f32 = 60.0;
+/// Hard per-arm `k` ceiling enforced by HelixDB `v3.10.1` hybrid search (`MAX_SEARCH_RESULT_COUNT`).
+pub(crate) const MAX_SEARCH_K: usize = 800;
 const MIB: usize = 1024 * 1024;
 const MIB_U64: u64 = 1024 * 1024;
+
+/// Computes valid `(arm_k, limit)` bounds for HelixDB `v3.10.1` native hybrid search.
+///
+/// HelixDB rejects `arm_k == 0`, `arm_k > 800`, or `limit > arm_k * 2` with
+/// `400 invalid_search_result_count`.
+pub(crate) fn hybrid_search_bounds(
+    requested_limit: usize,
+    overfetch_factor: usize,
+) -> (usize, usize) {
+    let limit_req = requested_limit.max(1);
+    let arm_k = limit_req
+        .saturating_mul(overfetch_factor.max(1))
+        .clamp(10, MAX_SEARCH_K);
+    let limit = limit_req.clamp(1, arm_k.saturating_mul(2));
+    (arm_k, limit)
+}
 
 pub struct HelixContextBackend {
     db: Arc<HelixDB>,
@@ -139,7 +156,7 @@ impl HelixContextBackend {
     }
 
     /// Flushes the writer's memtable to an L0 SST so a successor writer opening the store does
-    /// not need to replay the entire WAL backlog (HelixDB v3.10.0 handoff flush).
+    /// not need to replay the entire WAL backlog (HelixDB handoff flush).
     pub async fn flush_writer_memtable(&self) -> Result<()> {
         if self.mode == ServiceMode::Reader {
             return Err(backend_err("cannot flush memtable on read-only replica"));
@@ -411,7 +428,7 @@ struct NamespaceMeta {
 impl MemoryBackend for HelixContextBackend {
     fn describe(&self) -> String {
         format!(
-            "helix-db v3.10.0 embedded ({}) + {}",
+            "helix-db v3.10.1 embedded ({}) + {}",
             self.mode.as_str(),
             self.embedder.describe()
         )
@@ -536,6 +553,7 @@ impl HelixContextStore {
 
     async fn semantic_hits(&self, query: &str, k: usize) -> Result<Vec<RecallHit>> {
         let vec = self.embedder.embed_query(query, None).await?;
+        let k = k.clamp(1, MAX_SEARCH_K);
         let req = QueryRequest::read(
             read_batch()
                 .var_as(
@@ -561,6 +579,7 @@ impl HelixContextStore {
     }
 
     async fn lexical_hits(&self, query: &str, k: usize) -> Result<Vec<RecallHit>> {
+        let k = k.clamp(1, MAX_SEARCH_K);
         let req = QueryRequest::read(
             read_batch()
                 .var_as(
@@ -583,6 +602,34 @@ impl HelixContextStore {
         );
         let resp = self.exec(req).await?;
         Ok(parse_text_hits(&resp["hits"]))
+    }
+
+    async fn hybrid_hits(&self, query: &str, k: usize) -> Result<Vec<RecallHit>> {
+        let vec = self.embedder.embed_query(query, None).await?;
+        let (arm_k, limit) = hybrid_search_bounds(k, 3);
+        let req = QueryRequest::read(
+            read_batch()
+                .var_as(
+                    "hits",
+                    g().hybrid_search_nodes(
+                        LABEL_RECORD,
+                        HybridVectorArm::new("embedding", vec, arm_k),
+                        HybridTextArm::new("text", query, arm_k),
+                        limit,
+                        RrfK::DEFAULT,
+                        Some(PropertyInput::from(self.namespace.as_str())),
+                    )
+                    .value_map(Some(vec![
+                        "record_id",
+                        "text",
+                        "timestamp",
+                        "$rrf_score",
+                    ])),
+                )
+                .returning(["hits"]),
+        );
+        let resp = self.exec(req).await?;
+        Ok(parse_hybrid_hits(&resp["hits"]))
     }
 }
 
@@ -660,17 +707,10 @@ impl MemoryStore for HelixContextStore {
                 hits: self.lexical_hits(text, k).await?,
                 fallback: None,
             }),
-            RecallMode::Hybrid => {
-                let fetch_k = (k * 3).max(10);
-                let (sem, lex) = tokio::try_join!(
-                    self.semantic_hits(text, fetch_k),
-                    self.lexical_hits(text, fetch_k),
-                )?;
-                Ok(Recall {
-                    hits: fuse_rrf(sem, lex, k),
-                    fallback: None,
-                })
-            }
+            RecallMode::Hybrid => Ok(Recall {
+                hits: self.hybrid_hits(text, k).await?,
+                fallback: None,
+            }),
         }
     }
 
@@ -876,35 +916,25 @@ fn parse_text_hits(val: &Value) -> Vec<RecallHit> {
         .collect()
 }
 
-/// Fuses ranked vector and lexical hit lists with Reciprocal Rank Fusion (best first).
-pub fn fuse_rrf(semantic: Vec<RecallHit>, lexical: Vec<RecallHit>, k: usize) -> Vec<RecallHit> {
-    let mut scores: HashMap<String, (f32, RecallHit)> = HashMap::new();
-    for (rank, hit) in semantic.into_iter().enumerate() {
-        let contrib = 1.0 / (RRF_K + (rank as f32) + 1.0);
-        scores
-            .entry(hit.id.clone())
-            .and_modify(|(s, _)| *s += contrib)
-            .or_insert((contrib, hit));
-    }
-    for (rank, hit) in lexical.into_iter().enumerate() {
-        let contrib = 1.0 / (RRF_K + (rank as f32) + 1.0);
-        scores
-            .entry(hit.id.clone())
-            .and_modify(|(s, _)| *s += contrib)
-            .or_insert((contrib, hit));
-    }
-    let mut ranked: Vec<(f32, RecallHit)> = scores.into_values().collect();
-    ranked.sort_by(|a, b| {
-        b.0.total_cmp(&a.0)
-            .then_with(|| b.1.timestamp.cmp(&a.1.timestamp))
-            .then_with(|| a.1.id.cmp(&b.1.id))
-    });
-    ranked
-        .into_iter()
-        .take(k.max(1))
-        .map(|(score, mut hit)| {
-            hit.score = Some(score);
-            hit
+fn parse_hybrid_hits(val: &Value) -> Vec<RecallHit> {
+    let Some(rows) = val.as_array() else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter_map(|row| {
+            let id = row.get("record_id")?.as_str()?.to_owned();
+            let text = row.get("text")?.as_str()?.to_owned();
+            let timestamp = row.get("timestamp").and_then(Value::as_i64);
+            let score = row
+                .get("$rrf_score")
+                .and_then(Value::as_f64)
+                .map(|s| s as f32);
+            Some(RecallHit {
+                id,
+                text,
+                score,
+                timestamp,
+            })
         })
         .collect()
 }
@@ -1010,7 +1040,7 @@ mod tests {
         assert!(backend.is_ready());
         assert!(backend.is_live());
         assert!(!backend.is_fenced());
-        assert!(backend.describe().contains("helix-db v3.10.0"));
+        assert!(backend.describe().contains("helix-db v3.10.1"));
 
         assert!(backend.open("proj-a").await.unwrap().is_none());
         let store_a = backend.open_or_create("proj-a").await.unwrap();
@@ -1235,19 +1265,82 @@ mod tests {
     }
 
     #[test]
-    fn rrf_merges_and_boosts_shared_hits() {
-        let hit = |id: &str| RecallHit {
-            id: id.into(),
-            text: id.into(),
-            score: Some(1.0),
-            timestamp: Some(1),
-        };
-        let merged = fuse_rrf(
-            vec![hit("a"), hit("b"), hit("c")],
-            vec![hit("b"), hit("d"), hit("a")],
-            2,
+    fn hybrid_bounds_clamps_to_helix_limits() {
+        assert_eq!(hybrid_search_bounds(0, 3), (10, 1));
+        assert_eq!(hybrid_search_bounds(5, 3), (15, 5));
+        assert_eq!(hybrid_search_bounds(300, 3), (MAX_SEARCH_K, 300));
+        assert_eq!(hybrid_search_bounds(1_200, 3), (MAX_SEARCH_K, 1_200));
+        assert_eq!(
+            hybrid_search_bounds(5_000, 3),
+            (MAX_SEARCH_K, MAX_SEARCH_K * 2)
         );
-        let ids: Vec<&str> = merged.iter().map(|h| h.id.as_str()).collect();
-        assert_eq!(ids, vec!["b", "a"]);
+        assert_eq!(
+            hybrid_search_bounds(usize::MAX, 3),
+            (MAX_SEARCH_K, MAX_SEARCH_K * 2)
+        );
+    }
+
+    #[tokio::test]
+    async fn native_hybrid_search_boosts_shared_hits_clamps_k_and_handles_empty_text_arm() {
+        let storage = StorageConfig::Memory {
+            database: "test-native-hybrid".into(),
+        };
+        let backend = HelixContextBackend::open(
+            &storage,
+            &HybridCacheConfig::default(),
+            ServiceMode::Writer,
+            Arc::new(HashEmbedder::new(64)),
+        )
+        .await
+        .unwrap();
+        let store = backend.open_or_create("proj-hybrid").await.unwrap();
+        store
+            .put(vec![
+                rec("both", "consensus protocol raft election timeout", 10),
+                rec("lex-only", "consensus", 20),
+                rec("other", "unrelated gardening notes", 30),
+            ])
+            .await
+            .unwrap();
+
+        let res = store
+            .recall(RecallQuery {
+                text: "consensus protocol raft election".into(),
+                k: 2,
+                mode: RecallMode::Hybrid,
+            })
+            .await
+            .unwrap();
+        assert_eq!(res.hits.first().map(|h| h.id.as_str()), Some("both"));
+        assert!(
+            res.hits[0].score.unwrap_or(0.0) > 0.0,
+            "expected positive $rrf_score: {:?}",
+            res.hits[0]
+        );
+
+        // Large k (> 800) must clamp cleanly instead of returning invalid_search_result_count.
+        let large = store
+            .recall(RecallQuery {
+                text: "consensus".into(),
+                k: 2_500,
+                mode: RecallMode::Hybrid,
+            })
+            .await
+            .unwrap();
+        assert!(!large.hits.is_empty());
+
+        // Query whose BM25 arm matches nothing still returns vector-ranked hits.
+        let empty_text_arm = store
+            .recall(RecallQuery {
+                text: "??? --- !!!".into(),
+                k: 2,
+                mode: RecallMode::Hybrid,
+            })
+            .await
+            .unwrap();
+        assert!(!empty_text_arm.hits.is_empty());
+        assert!(empty_text_arm.hits[0].score.unwrap_or(0.0) > 0.0);
+
+        backend.close().await.unwrap();
     }
 }

@@ -10,6 +10,37 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and valerie adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (pre-1.0: MINOR bumps may include breaking changes).
 
+## [0.8.1] - 2026-12-23
+
+### Added
+
+- **Multi-hop SDLC context lineage & shortest-path queries** (`valerie-memory`, `valerie-context`,
+  `valerie-backend`):
+  - Extended `GET /v1/namespaces/{ns}/context/lineage` and `GET /api/sessions/{id}/context/lineage`
+    with optional `depth` (`1..=8`, default `1`) and `limit` (`1..=200`, default `64`) query
+    parameters, populating `outgoing_reachable` / `incoming_reachable` via HelixDB `v3.10.1`
+    streamed `repeat(...).dedup().limit(...)` in the same single-lookup read batch.
+  - Added `POST /v1/namespaces/{ns}/context/path` and `POST /api/sessions/{id}/context/path`
+    (`ShortestPathRequest` / `ShortestPathResponse` with `from`, `to`, optional `relation`,
+    `direction`, and `max_depth`) backed by HelixDB `v3.10.1` bidirectional BFS
+    `shortest_path_with` and `$id` point-read hydration.
+
+### Changed
+
+- `valerie-context`:
+  - Upgraded embedded `helix-db` and `db` (`helix-db-engine`) from `v3.10.0` to `v3.10.1` (Docker
+    `v0.0.23`: native hybrid search, index-served filters/range merges/`$id` point reads, streamed
+    repeats, and bidirectional `shortest_path`; storage-compatible with `v3.10.0`).
+  - Replaced dual vector + BM25 queries and client-side RRF (`fuse_rrf` / `fuse_context_rrf`) with
+    single-snapshot native HelixDB `hybrid_search_nodes` and prefiltered `.hybrid_search(...)`
+    (with `RrfK::DEFAULT = 60`, native `$rrf_score`, and strict `arm_k <= 800` / `limit <= arm_k * 2`
+    bound clamping).
+  - Pushed `Predicate::contains("search_text", sub)` directly into the SDLC prefilter traversal for
+    all recall modes so combined `query + substring` recall executes in one query without drowning
+    out exact matches.
+  - Refactored `lineage` to bind `ns_node_id` once via `NodeRef::var("root")`, cutting unique-index
+    lookups per lineage call from 3 to 1.
+
 ## [0.8.0] - 2026-12-17
 
 ### Added

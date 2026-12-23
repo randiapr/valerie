@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use jiff::Timestamp;
 use valerie_memory::context::{
     ContextGraphStore, ContextNodeInput, ContextRecallRequest, ContextRecallResponse,
-    LineageResponse,
+    LineageOptions, LineageResponse, ShortestPathRequest, ShortestPathResponse,
 };
 use valerie_memory::{
     MemoryBackend, MemoryError, MemoryRecord, MemoryStore, RecallMode, RecallQuery,
@@ -228,9 +228,19 @@ impl MemoryService {
         &self,
         scope: &Scope,
         node_id: &str,
+        options: LineageOptions,
     ) -> Result<Option<LineageResponse>, MemoryServiceError> {
         let graph = self.context_graph()?;
-        Ok(graph.lineage(&scope.namespace, node_id).await?)
+        Ok(graph.lineage(&scope.namespace, node_id, options).await?)
+    }
+
+    pub async fn context_shortest_path(
+        &self,
+        scope: &Scope,
+        request: ShortestPathRequest,
+    ) -> Result<ShortestPathResponse, MemoryServiceError> {
+        let graph = self.context_graph()?;
+        Ok(graph.shortest_path(&scope.namespace, request).await?)
     }
 
     pub fn set_failed(&self, why: String) {

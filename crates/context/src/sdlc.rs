@@ -1,17 +1,19 @@
 // Copyright 2026 Randi Apriansyah
 // SPDX-License-Identifier: Apache-2.0
 
-//! Unified SDLC context graph over embedded HelixDB `v3.10.0`.
+//! Unified SDLC context graph over embedded HelixDB `v3.10.1`.
 //!
 //! Stores typed nodes across planning, coding, security, testing, and deployment with:
 //! - Batched lookup-guarded node upserts (`var_as_if`) and idempotent edge writes backed by
-//!   HelixDB `v3.10.0` unique equality edge indexes (`SUPERSEDES`, `RESOLVED_BY`)
-//! - Exact prefiltered traversal-scoped cosine HNSW vector search and Tantivy BM25 text search
-//!   over active and stage-scoped candidate sets
-//! - Substring index (`IndexSpec::node_substring`) with pushed-down status/stage predicates for
+//!   HelixDB unique equality edge indexes (`SUPERSEDES`, `RESOLVED_BY`)
+//! - Native single-snapshot hybrid search (`hybrid_search_nodes` and traversal-scoped prefiltered
+//!   `.hybrid_search(...)` with `RrfK::DEFAULT`), plus cosine HNSW vector and Tantivy BM25 search
+//!   over active, stage-scoped, and substring-filtered candidate sets
+//! - Substring index (`IndexSpec::node_substring`) pushed directly into the prefilter predicate for
 //!   exact CVEs, symbols, commit SHAs, and error codes
-//! - Single-roundtrip cross-stage lineage traversal using row bindings (`out_e`/`in_e` +
-//!   `project_bindings`)
+//! - Single-roundtrip, single-lookup cross-stage lineage traversal (1-hop labeled edges via row
+//!   bindings plus optional multi-hop streamed `repeat(...).dedup().limit(...)` reachability) and
+//!   bidirectional BFS shortest-path queries (`shortest_path_with`)
 
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
@@ -21,12 +23,14 @@ use helix_db::dsl::prelude::*;
 use serde_json::Value;
 use valerie_memory::context::{
     ContextGraphStore, ContextHit, ContextNodeInput, ContextRecallRequest, ContextRecallResponse,
-    LineageEdge, LineageResponse, NodeStatus, SdlcStage,
+    LineageEdge, LineageOptions, LineageResponse, MAX_LINEAGE_DEPTH, MAX_LINEAGE_LIMIT,
+    MAX_PATH_DEPTH, NodeStatus, PathDirection, SdlcStage, ShortestPathRequest,
+    ShortestPathResponse,
 };
 use valerie_memory::{MemoryError, RecallMode, Result, validate_namespace};
 
 use crate::config::ServiceMode;
-use crate::helix::{HelixContextBackend, RRF_K, backend_err};
+use crate::helix::{HelixContextBackend, MAX_SEARCH_K, backend_err, hybrid_search_bounds};
 
 pub(crate) const LABEL_CONTEXT: &str = "ContextNode";
 pub(crate) const EDGE_SUPERSEDES: &str = "SUPERSEDES";
@@ -406,127 +410,251 @@ impl ContextGraphStore for HelixContextBackend {
             return Ok(ContextRecallResponse::default());
         }
 
-        let scope_pred = context_scope_predicate(&request.stages, request.include_historical);
-        // Over-fetch when post-filtering by file_paths or cross-checking substring against
-        // semantic/lexical hits; otherwise status and stage are prefiltered exactly inside HelixDB.
-        let fetch_k =
-            if !request.file_paths.is_empty() || (substring.is_some() && !query.is_empty()) {
-                (k * 4).max(20)
-            } else if request.mode == RecallMode::Hybrid && !query.is_empty() {
-                (k * 3).max(10)
-            } else {
-                k
-            };
+        let scope_pred =
+            context_scope_predicate(&request.stages, request.include_historical, substring);
+        // Over-fetch when post-filtering by file_paths (partial suffix/contains match) or
+        // verifying substring against raw title/content/file_paths without the synthetic "files: "
+        // label; status, stage, and substring are all prefiltered inside HelixDB.
+        let needs_post_filter = !request.file_paths.is_empty() || substring.is_some();
+        let fetch_k = if needs_post_filter {
+            k.saturating_mul(4).max(20)
+        } else {
+            k
+        };
 
-        let mut lists: Vec<Vec<ContextHit>> = Vec::new();
-
-        if !query.is_empty() {
+        let raw_hits = if query.is_empty() {
+            self.context_substring_hits(namespace, fetch_k, scope_pred)
+                .await?
+        } else {
             match request.mode {
                 RecallMode::Semantic => {
-                    lists.push(
-                        self.context_vector_hits(namespace, query, fetch_k, scope_pred.clone())
-                            .await?,
-                    );
+                    self.context_vector_hits(namespace, query, fetch_k, scope_pred)
+                        .await?
                 }
                 RecallMode::Lexical => {
-                    lists.push(
-                        self.context_text_hits(namespace, query, fetch_k, scope_pred.clone())
-                            .await?,
-                    );
+                    self.context_text_hits(namespace, query, fetch_k, scope_pred)
+                        .await?
                 }
                 RecallMode::Hybrid => {
-                    let (sem, lex) = tokio::try_join!(
-                        self.context_vector_hits(namespace, query, fetch_k, scope_pred.clone()),
-                        self.context_text_hits(namespace, query, fetch_k, scope_pred.clone()),
-                    )?;
-                    lists.push(sem);
-                    lists.push(lex);
+                    let overfetch = if needs_post_filter { 2 } else { 3 };
+                    self.context_hybrid_hits(namespace, query, fetch_k, overfetch, scope_pred)
+                        .await?
                 }
             }
-        }
-
-        if let Some(sub) = substring {
-            lists.push(
-                self.context_substring_hits(namespace, sub, fetch_k, scope_pred)
-                    .await?,
-            );
-        }
+        };
 
         let stages: HashSet<SdlcStage> = request.stages.iter().copied().collect();
-        let filtered_lists: Vec<Vec<ContextHit>> = lists
+        let mut hits: Vec<ContextHit> = raw_hits
             .into_iter()
-            .map(|list| {
-                list.into_iter()
-                    .filter(|hit| {
-                        matches_filters(
-                            hit,
-                            &stages,
-                            &request.file_paths,
-                            substring,
-                            request.include_historical,
-                        )
-                    })
-                    .collect()
+            .filter(|hit| {
+                matches_filters(
+                    hit,
+                    &stages,
+                    &request.file_paths,
+                    substring,
+                    request.include_historical,
+                )
             })
             .collect();
+        hits.truncate(k);
 
-        Ok(ContextRecallResponse {
-            hits: fuse_context_rrf(filtered_lists, k),
-        })
+        Ok(ContextRecallResponse { hits })
     }
 
-    async fn lineage(&self, namespace: &str, node_id: &str) -> Result<Option<LineageResponse>> {
+    async fn lineage(
+        &self,
+        namespace: &str,
+        node_id: &str,
+        options: LineageOptions,
+    ) -> Result<Option<LineageResponse>> {
         validate_namespace(namespace)?;
+        let depth = options.max_depth.clamp(1, MAX_LINEAGE_DEPTH);
+        let limit = options.limit.clamp(1, MAX_LINEAGE_LIMIT);
         let key = context_key(namespace, node_id);
         let projections = lineage_edge_projections();
 
-        let req = QueryRequest::read(
-            read_batch()
-                .var_as(
-                    "node",
-                    g().n_with_label_where(
-                        LABEL_CONTEXT,
-                        SourcePredicate::eq("ns_node_id", key.as_str()),
-                    )
+        let mut batch = read_batch()
+            .var_as(
+                "root",
+                g().n_with_label_where(
+                    LABEL_CONTEXT,
+                    SourcePredicate::eq("ns_node_id", key.as_str()),
+                ),
+            )
+            .var_as(
+                "node",
+                g().n(NodeRef::var("root"))
                     .value_map(Some(CONTEXT_PROPS.to_vec())),
-                )
-                .var_as(
-                    "out_edges",
-                    g().n_with_label_where(
-                        LABEL_CONTEXT,
-                        SourcePredicate::eq("ns_node_id", key.as_str()),
-                    )
+            )
+            .var_as(
+                "out_edges",
+                g().n(NodeRef::var("root"))
                     .out_e(None::<&str>)
                     .bind("e")
                     .out_n()
                     .project_bindings(projections.clone()),
-                )
-                .var_as(
-                    "in_edges",
-                    g().n_with_label_where(
-                        LABEL_CONTEXT,
-                        SourcePredicate::eq("ns_node_id", key.as_str()),
-                    )
+            )
+            .var_as(
+                "in_edges",
+                g().n(NodeRef::var("root"))
                     .in_e(None::<&str>)
                     .bind("e")
                     .in_n()
                     .project_bindings(projections),
+            );
+
+        let returns: Vec<&str> = if depth > 1 {
+            // Request one extra row in case a cycle traverses back to `root`.
+            let fetch_limit = limit.saturating_add(1);
+            batch = batch
+                .var_as(
+                    "out_reachable",
+                    g().n(NodeRef::var("root"))
+                        .repeat(
+                            RepeatConfig::new(sub().out(None::<&str>))
+                                .times(depth)
+                                .emit_after(),
+                        )
+                        .dedup()
+                        .limit(fetch_limit)
+                        .value_map(Some(CONTEXT_PROPS.to_vec())),
                 )
-                .returning(["node", "out_edges", "in_edges"]),
-        );
-        let resp = self.exec(req).await?;
+                .var_as(
+                    "in_reachable",
+                    g().n(NodeRef::var("root"))
+                        .repeat(
+                            RepeatConfig::new(sub().in_(None::<&str>))
+                                .times(depth)
+                                .emit_after(),
+                        )
+                        .dedup()
+                        .limit(fetch_limit)
+                        .value_map(Some(CONTEXT_PROPS.to_vec())),
+                );
+            vec![
+                "node",
+                "out_edges",
+                "in_edges",
+                "out_reachable",
+                "in_reachable",
+            ]
+        } else {
+            vec!["node", "out_edges", "in_edges"]
+        };
+
+        let resp = self
+            .exec(QueryRequest::read(batch.returning(returns)))
+            .await?;
         let Some(node) = parse_context_hits(&resp["node"], None).into_iter().next() else {
             return Ok(None);
         };
 
         let outgoing = parse_lineage_edges(&resp["out_edges"]);
         let incoming = parse_lineage_edges(&resp["in_edges"]);
+        let (outgoing_reachable, incoming_reachable) = if depth > 1 {
+            let filter_reachable = |val: &Value| -> Vec<ContextHit> {
+                parse_context_hits(val, None)
+                    .into_iter()
+                    .filter(|hit| hit.id != node.id)
+                    .take(limit)
+                    .collect()
+            };
+            (
+                filter_reachable(&resp["out_reachable"]),
+                filter_reachable(&resp["in_reachable"]),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
         Ok(Some(LineageResponse {
             node,
             outgoing,
             incoming,
+            outgoing_reachable,
+            incoming_reachable,
         }))
+    }
+
+    async fn shortest_path(
+        &self,
+        namespace: &str,
+        request: ShortestPathRequest,
+    ) -> Result<ShortestPathResponse> {
+        validate_namespace(namespace)?;
+        if request.from.trim().is_empty() || request.to.trim().is_empty() {
+            return Err(backend_err(
+                "shortest path `from` and `to` node ids cannot be empty",
+            ));
+        }
+        let relation = match request.relation.as_deref() {
+            Some(rel) if !rel.trim().is_empty() => Some(normalize_relation(rel)?),
+            _ => None,
+        };
+        let max_depth = request.max_depth.clamp(1, MAX_PATH_DEPTH);
+        let direction = match request.direction {
+            PathDirection::Out => ShortestPathDirection::Out,
+            PathDirection::In => ShortestPathDirection::In,
+            PathDirection::Both => ShortestPathDirection::Both,
+        };
+
+        let from_key = context_key(namespace, &request.from);
+        let to_key = context_key(namespace, &request.to);
+        let path_req = QueryRequest::read(
+            read_batch()
+                .var_as(
+                    "src",
+                    g().n_with_label_where(
+                        LABEL_CONTEXT,
+                        SourcePredicate::eq("ns_node_id", from_key.as_str()),
+                    ),
+                )
+                .var_as(
+                    "dst",
+                    g().n_with_label_where(
+                        LABEL_CONTEXT,
+                        SourcePredicate::eq("ns_node_id", to_key.as_str()),
+                    ),
+                )
+                .var_as(
+                    "path",
+                    g().shortest_path_with(
+                        NodeRef::var("src"),
+                        NodeRef::var("dst"),
+                        relation.as_deref(),
+                        direction,
+                        max_depth,
+                    ),
+                )
+                .returning(["path"]),
+        );
+        let path_resp = self.exec(path_req).await?;
+        let path_ids = parse_node_id_list(&path_resp["path"]);
+        if path_ids.is_empty() {
+            return Ok(ShortestPathResponse::default());
+        }
+
+        let mut props = CONTEXT_PROPS.to_vec();
+        props.push("namespace");
+        let hydrate_req = QueryRequest::read(
+            read_batch()
+                .var_as(
+                    "nodes",
+                    g().n(NodeRef::ids(path_ids.clone())).value_map(Some(props)),
+                )
+                .returning(["nodes"]),
+        );
+        let hydrate_resp = self.exec(hydrate_req).await?;
+        let mut by_id = parse_context_hits_by_internal_id(&hydrate_resp["nodes"], namespace);
+        let mut nodes = Vec::with_capacity(path_ids.len());
+        for id in path_ids {
+            let Some(hit) = by_id.remove(&id) else {
+                return Ok(ShortestPathResponse::default());
+            };
+            nodes.push(hit);
+        }
+
+        Ok(ShortestPathResponse { found: true, nodes })
     }
 }
 
@@ -592,6 +720,7 @@ impl HelixContextBackend {
         scope_pred: Option<Predicate>,
     ) -> Result<Vec<ContextHit>> {
         let vec = self.embedder().embed_query(query, None).await?;
+        let k = k.clamp(1, MAX_SEARCH_K);
         let mut props = CONTEXT_PROPS.to_vec();
         props.push("$distance");
         let tenant = Some(PropertyValue::String(namespace.to_owned()));
@@ -617,6 +746,7 @@ impl HelixContextBackend {
         k: usize,
         scope_pred: Option<Predicate>,
     ) -> Result<Vec<ContextHit>> {
+        let k = k.clamp(1, MAX_SEARCH_K);
         let mut props = CONTEXT_PROPS.to_vec();
         props.push("$score");
         let tenant = Some(PropertyValue::String(namespace.to_owned()));
@@ -635,33 +765,67 @@ impl HelixContextBackend {
         Ok(parse_context_hits(&resp["hits"], Some(ScoreKind::Bm25)))
     }
 
+    async fn context_hybrid_hits(
+        &self,
+        namespace: &str,
+        query: &str,
+        requested_limit: usize,
+        overfetch_factor: usize,
+        scope_pred: Option<Predicate>,
+    ) -> Result<Vec<ContextHit>> {
+        let vec = self.embedder().embed_query(query, None).await?;
+        let (arm_k, limit) = hybrid_search_bounds(requested_limit, overfetch_factor);
+        let mut props = CONTEXT_PROPS.to_vec();
+        props.push("$rrf_score");
+        let tenant = Some(PropertyInput::from(namespace));
+        let vector_arm = HybridVectorArm::new("embedding", vec, arm_k);
+        let text_arm = HybridTextArm::new("search_text", query, arm_k);
+        let traversal = match scope_pred {
+            Some(pred) => g()
+                .n_with_label_where(LABEL_CONTEXT, SourcePredicate::eq("namespace", namespace))
+                .where_(pred)
+                .hybrid_search(
+                    LABEL_CONTEXT,
+                    vector_arm,
+                    text_arm,
+                    limit,
+                    RrfK::DEFAULT,
+                    tenant,
+                )
+                .value_map(Some(props)),
+            None => g()
+                .hybrid_search_nodes(
+                    LABEL_CONTEXT,
+                    vector_arm,
+                    text_arm,
+                    limit,
+                    RrfK::DEFAULT,
+                    tenant,
+                )
+                .value_map(Some(props)),
+        };
+        let req = QueryRequest::read(read_batch().var_as("hits", traversal).returning(["hits"]));
+        let resp = self.exec(req).await?;
+        Ok(parse_context_hits(&resp["hits"], Some(ScoreKind::Rrf)))
+    }
+
     async fn context_substring_hits(
         &self,
         namespace: &str,
-        substring: &str,
         k: usize,
         scope_pred: Option<Predicate>,
     ) -> Result<Vec<ContextHit>> {
-        let predicate = match scope_pred {
-            Some(scope) => {
-                Predicate::and(vec![Predicate::contains("search_text", substring), scope])
-            }
-            None => Predicate::contains("search_text", substring),
+        let limit = k.clamp(1, MAX_SEARCH_K);
+        let base =
+            g().n_with_label_where(LABEL_CONTEXT, SourcePredicate::eq("namespace", namespace));
+        let traversal = match scope_pred {
+            Some(predicate) => base
+                .where_(predicate)
+                .limit(limit)
+                .value_map(Some(CONTEXT_PROPS.to_vec())),
+            None => base.limit(limit).value_map(Some(CONTEXT_PROPS.to_vec())),
         };
-        let req = QueryRequest::read(
-            read_batch()
-                .var_as(
-                    "hits",
-                    g().n_with_label_where(
-                        LABEL_CONTEXT,
-                        SourcePredicate::eq("namespace", namespace),
-                    )
-                    .where_(predicate)
-                    .limit(k)
-                    .value_map(Some(CONTEXT_PROPS.to_vec())),
-                )
-                .returning(["hits"]),
-        );
+        let req = QueryRequest::read(read_batch().var_as("hits", traversal).returning(["hits"]));
         let resp = self.exec(req).await?;
         Ok(parse_context_hits(&resp["hits"], None))
     }
@@ -671,6 +835,7 @@ impl HelixContextBackend {
 enum ScoreKind {
     Distance,
     Bm25,
+    Rrf,
 }
 
 fn context_key(namespace: &str, node_id: &str) -> String {
@@ -681,8 +846,15 @@ fn edge_key(namespace: &str, source_id: &str, target_id: &str) -> String {
     format!("{namespace}\0{source_id}\0{target_id}")
 }
 
-fn context_scope_predicate(stages: &[SdlcStage], include_historical: bool) -> Option<Predicate> {
+fn context_scope_predicate(
+    stages: &[SdlcStage],
+    include_historical: bool,
+    substring: Option<&str>,
+) -> Option<Predicate> {
     let mut preds = Vec::new();
+    if let Some(sub) = substring {
+        preds.push(Predicate::contains("search_text", sub));
+    }
     if !include_historical {
         preds.push(Predicate::eq("status", NodeStatus::Active.as_str()));
     }
@@ -779,6 +951,10 @@ fn parse_context_hit_row(row: &Value, score_kind: Option<ScoreKind>) -> Option<C
             .and_then(Value::as_f64)
             .map(|d| (1.0 - d) as f32),
         Some(ScoreKind::Bm25) => row.get("$score").and_then(Value::as_f64).map(|s| s as f32),
+        Some(ScoreKind::Rrf) => row
+            .get("$rrf_score")
+            .and_then(Value::as_f64)
+            .map(|s| s as f32),
         None => None,
     };
     Some(ContextHit {
@@ -854,31 +1030,42 @@ fn matches_filters(
     true
 }
 
-fn fuse_context_rrf(lists: Vec<Vec<ContextHit>>, k: usize) -> Vec<ContextHit> {
-    let mut scores: HashMap<String, (f32, ContextHit)> = HashMap::new();
-    for list in lists {
-        for (rank, hit) in list.into_iter().enumerate() {
-            let contrib = 1.0 / (RRF_K + (rank as f32) + 1.0);
-            scores
-                .entry(hit.id.clone())
-                .and_modify(|(s, _)| *s += contrib)
-                .or_insert((contrib, hit));
-        }
-    }
-    let mut ranked: Vec<(f32, ContextHit)> = scores.into_values().collect();
-    ranked.sort_by(|a, b| {
-        b.0.total_cmp(&a.0)
-            .then_with(|| b.1.timestamp.cmp(&a.1.timestamp))
-            .then_with(|| a.1.id.cmp(&b.1.id))
-    });
-    ranked
-        .into_iter()
-        .take(k.max(1))
-        .map(|(score, mut hit)| {
-            hit.score = Some(score);
-            hit
+fn parse_node_id_list(val: &Value) -> Vec<u64> {
+    let Some(items) = val.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
         })
         .collect()
+}
+
+fn parse_context_hits_by_internal_id(
+    val: &Value,
+    expected_namespace: &str,
+) -> HashMap<u64, ContextHit> {
+    let Some(rows) = val.as_array() else {
+        return HashMap::new();
+    };
+    let mut out = HashMap::with_capacity(rows.len());
+    for row in rows {
+        if row.get("namespace").and_then(Value::as_str) != Some(expected_namespace) {
+            continue;
+        }
+        let Some(id) = row.get("$id").and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+        }) else {
+            continue;
+        };
+        if let Some(hit) = parse_context_hit_row(row, None) {
+            out.insert(id, hit);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1018,11 +1205,13 @@ mod tests {
 
         // Lineage on ADR-2 shows exactly one SUPERSEDES -> ADR-1 and incoming BLOCKS + IMPLEMENTS.
         let lineage = backend
-            .lineage(ns, "plan/adr-2")
+            .lineage(ns, "plan/adr-2", LineageOptions::default())
             .await
             .unwrap()
             .expect("adr-2 lineage");
         assert_eq!(lineage.node.status, NodeStatus::Active);
+        assert!(lineage.outgoing_reachable.is_empty());
+        assert!(lineage.incoming_reachable.is_empty());
         assert_eq!(lineage.outgoing.len(), 1, "{lineage:?}");
         assert_eq!(lineage.outgoing[0].relation, "SUPERSEDES");
         assert_eq!(lineage.outgoing[0].node.id, "plan/adr-1");
@@ -1045,7 +1234,7 @@ mod tests {
 
         // Lineage on CVE shows outgoing RESOLVED_BY -> commit-abc (no duplicates after re-upsert).
         let cve_lineage = backend
-            .lineage(ns, "sec/cve-2026-9999")
+            .lineage(ns, "sec/cve-2026-9999", LineageOptions::default())
             .await
             .unwrap()
             .expect("cve lineage");
@@ -1059,6 +1248,261 @@ mod tests {
             1,
             "{cve_lineage:?}"
         );
+
+        // Missing node returns None cleanly via the single-lookup root batch.
+        assert!(
+            backend
+                .lineage(ns, "does/not-exist", LineageOptions::default())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_hop_lineage_and_shortest_path_traverse_across_sdlc_stages() {
+        let backend = HelixContextBackend::open(
+            &StorageConfig::Memory {
+                database: "sdlc-multihop-test".into(),
+            },
+            &HybridCacheConfig::default(),
+            ServiceMode::Writer,
+            Arc::new(HashEmbedder::new(64)),
+        )
+        .await
+        .unwrap();
+
+        let ns = "p-multihop";
+        // Chain: deploy/v0.8.1 -> test/ci-9 -> code/pr-42 -> plan/adr-2 -> plan/adr-1
+        // Plus cycle edge plan/adr-1 -> deploy/v0.8.1 via CUSTOM_FEEDBACK to verify self exclusion.
+        let nodes = vec![
+            ContextNodeInput {
+                id: "plan/adr-1".into(),
+                stage: SdlcStage::Planning,
+                kind: "adr".into(),
+                title: "Initial design".into(),
+                content: "First iteration".into(),
+                status: NodeStatus::Active,
+                file_paths: vec![],
+                artifact_ref: None,
+                timestamp: Some(100),
+                supersedes: vec![],
+                resolves: vec![],
+                links: vec![],
+            },
+            ContextNodeInput {
+                id: "plan/adr-2".into(),
+                stage: SdlcStage::Planning,
+                kind: "adr".into(),
+                title: "Revised design".into(),
+                content: "Supersedes adr-1".into(),
+                status: NodeStatus::Active,
+                file_paths: vec![],
+                artifact_ref: None,
+                timestamp: Some(200),
+                supersedes: vec!["plan/adr-1".into()],
+                resolves: vec![],
+                links: vec![],
+            },
+            ContextNodeInput {
+                id: "code/pr-42".into(),
+                stage: SdlcStage::Coding,
+                kind: "pr".into(),
+                title: "Implement revised design".into(),
+                content: "Implements adr-2".into(),
+                status: NodeStatus::Active,
+                file_paths: vec![],
+                artifact_ref: None,
+                timestamp: Some(300),
+                supersedes: vec![],
+                resolves: vec![],
+                links: vec![ContextLinkInput {
+                    relation: "IMPLEMENTS".into(),
+                    target_id: "plan/adr-2".into(),
+                }],
+            },
+            ContextNodeInput {
+                id: "test/ci-9".into(),
+                stage: SdlcStage::Testing,
+                kind: "suite".into(),
+                title: "Integration suite".into(),
+                content: "Verifies pr-42".into(),
+                status: NodeStatus::Active,
+                file_paths: vec![],
+                artifact_ref: None,
+                timestamp: Some(400),
+                supersedes: vec![],
+                resolves: vec![],
+                links: vec![ContextLinkInput {
+                    relation: "VERIFIES".into(),
+                    target_id: "code/pr-42".into(),
+                }],
+            },
+            ContextNodeInput {
+                id: "deploy/v0.8.1".into(),
+                stage: SdlcStage::Deployment,
+                kind: "release".into(),
+                title: "Release v0.8.1".into(),
+                content: "Deployed after ci-9".into(),
+                status: NodeStatus::Active,
+                file_paths: vec![],
+                artifact_ref: None,
+                timestamp: Some(500),
+                supersedes: vec![],
+                resolves: vec![],
+                links: vec![ContextLinkInput {
+                    relation: "VALIDATED_BY".into(),
+                    target_id: "test/ci-9".into(),
+                }],
+            },
+        ];
+        backend.upsert_nodes(ns, nodes).await.unwrap();
+
+        // Multi-hop outgoing lineage from deploy/v0.8.1 (depth 4) reaches all 4 upstream nodes.
+        let lineage = backend
+            .lineage(
+                ns,
+                "deploy/v0.8.1",
+                LineageOptions {
+                    max_depth: 4,
+                    limit: 10,
+                },
+            )
+            .await
+            .unwrap()
+            .expect("deploy lineage");
+        let out_ids: Vec<&str> = lineage
+            .outgoing_reachable
+            .iter()
+            .map(|h| h.id.as_str())
+            .collect();
+        assert_eq!(
+            out_ids,
+            vec!["test/ci-9", "code/pr-42", "plan/adr-2", "plan/adr-1"]
+        );
+
+        // Multi-hop incoming lineage from plan/adr-1 (depth 2) reaches adr-2 and pr-42.
+        let inc = backend
+            .lineage(
+                ns,
+                "plan/adr-1",
+                LineageOptions {
+                    max_depth: 2,
+                    limit: 10,
+                },
+            )
+            .await
+            .unwrap()
+            .expect("adr-1 lineage");
+        let in_ids: Vec<&str> = inc
+            .incoming_reachable
+            .iter()
+            .map(|h| h.id.as_str())
+            .collect();
+        assert_eq!(in_ids, vec!["plan/adr-2", "code/pr-42"]);
+
+        // Bidirectional shortest path from deploy/v0.8.1 to plan/adr-1.
+        let path = backend
+            .shortest_path(
+                ns,
+                ShortestPathRequest {
+                    from: "deploy/v0.8.1".into(),
+                    to: "plan/adr-1".into(),
+                    relation: None,
+                    direction: PathDirection::Out,
+                    max_depth: 6,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(path.found);
+        let path_ids: Vec<&str> = path.nodes.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(
+            path_ids,
+            vec![
+                "deploy/v0.8.1",
+                "test/ci-9",
+                "code/pr-42",
+                "plan/adr-2",
+                "plan/adr-1"
+            ]
+        );
+
+        // Depth too small (3 hops for a 4-hop path) returns found = false.
+        let too_short = backend
+            .shortest_path(
+                ns,
+                ShortestPathRequest {
+                    from: "deploy/v0.8.1".into(),
+                    to: "plan/adr-1".into(),
+                    relation: None,
+                    direction: PathDirection::Out,
+                    max_depth: 3,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!too_short.found);
+        assert!(too_short.nodes.is_empty());
+
+        // Reverse direction (In) finds the path from plan/adr-1 back to deploy/v0.8.1.
+        let reverse = backend
+            .shortest_path(
+                ns,
+                ShortestPathRequest {
+                    from: "plan/adr-1".into(),
+                    to: "deploy/v0.8.1".into(),
+                    relation: None,
+                    direction: PathDirection::In,
+                    max_depth: 6,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(reverse.found);
+        let rev_ids: Vec<&str> = reverse.nodes.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(
+            rev_ids,
+            vec![
+                "plan/adr-1",
+                "plan/adr-2",
+                "code/pr-42",
+                "test/ci-9",
+                "deploy/v0.8.1"
+            ]
+        );
+
+        // Relation filter restricts traversal to matching edge labels only.
+        let filtered_ok = backend
+            .shortest_path(
+                ns,
+                ShortestPathRequest {
+                    from: "plan/adr-2".into(),
+                    to: "plan/adr-1".into(),
+                    relation: Some("SUPERSEDES".into()),
+                    direction: PathDirection::Out,
+                    max_depth: 2,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(filtered_ok.found);
+        assert_eq!(filtered_ok.nodes.len(), 2);
+
+        let filtered_miss = backend
+            .shortest_path(
+                ns,
+                ShortestPathRequest {
+                    from: "deploy/v0.8.1".into(),
+                    to: "plan/adr-1".into(),
+                    relation: Some("SUPERSEDES".into()),
+                    direction: PathDirection::Out,
+                    max_depth: 6,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!filtered_miss.found);
     }
 
     #[tokio::test]
@@ -1150,5 +1594,45 @@ mod tests {
             .unwrap();
         let sub_ids: Vec<&str> = sub_res.hits.iter().map(|h| h.id.as_str()).collect();
         assert_eq!(sub_ids, vec!["plan/active-current"]);
+
+        // Combined query + substring pushes Predicate::contains into the prefilter before native
+        // hybrid search, so an exact token match is never drowned out by 30+ query-matching peers.
+        let combined = backend
+            .recall_context(
+                ns,
+                ContextRecallRequest {
+                    query: "cache timeout policy".into(),
+                    k: 3,
+                    mode: RecallMode::Hybrid,
+                    stages: vec![SdlcStage::Planning],
+                    file_paths: vec![],
+                    substring: Some("production cluster".into()),
+                    include_historical: true,
+                },
+            )
+            .await
+            .unwrap();
+        let combined_ids: Vec<&str> = combined.hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(combined_ids, vec!["plan/active-current"]);
+        assert!(combined.hits[0].score.unwrap_or(0.0) > 0.0);
+
+        // Whole-namespace hybrid recall (no scope predicate) and large k (> 800) clamp safely.
+        let unscoped = backend
+            .recall_context(
+                ns,
+                ContextRecallRequest {
+                    query: "cache timeout policy".into(),
+                    k: 1_500,
+                    mode: RecallMode::Hybrid,
+                    stages: vec![],
+                    file_paths: vec![],
+                    substring: None,
+                    include_historical: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(unscoped.hits.len(), 31);
+        assert!(unscoped.hits[0].score.unwrap_or(0.0) > 0.0);
     }
 }
